@@ -1,7 +1,22 @@
 """Small local integrity and capacity guards, shared by execution and maintenance."""
+import errno
 import shutil
 from pathlib import Path
 from .config import UserError
+
+
+def storage_error(exc):
+    """Turn known filesystem failures into actionable errors, not model failures."""
+    mapping={
+        errno.ENAMETOOLONG: ('保存路径或文件名超过当前存储的限制，请缩短保存位置', 400),
+        errno.ENOSPC: ('磁盘空间不足，无法写入图片文件，请释放空间后继续', 507),
+        errno.EDQUOT: ('存储配额不足，无法写入图片文件', 507),
+        errno.EACCES: ('保存位置不可写，请检查工作台存储权限', 403),
+        errno.EPERM: ('保存位置不可写，请检查工作台存储权限', 403),
+        errno.EROFS: ('保存位置是只读的，请更换可写目录', 403),
+    }
+    entry=mapping.get(exc.errno)
+    return UserError(*entry) if entry else None
 
 
 def require_space(path,needed=0):

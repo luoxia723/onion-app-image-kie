@@ -610,3 +610,80 @@ def test_logo_refresh_and_export_switch_only_use_local_layers_and_keep_versions(
     service.refresh_logos(rid,'logo-local-recovery',[yes]);recovered=settled(service,rid)
     assert recovered['status']=='completed' and len(executor.jobs)==calls
     assert next(o for o in recovered['outputs'] if o['placement_id']==yes)['logo_template']['width']==.13
+
+
+def test_learning_releases_fast_master_outputs_while_unrelated_master_is_running(runtime,monkeypatch):
+    service,executor,engine=runtime
+    run=baseline(service);rid=run['id'];service.confirm_baseline(rid,1)
+    compiled=engine.document(PREFIX+rid)['compiled']
+    slow=next(m['id'] for m in compiled['masters'] if not m.get('reuse_baseline'))
+    generated={m['id'] for m in compiled['masters'] if not m.get('reuse_baseline') and m['id']!=slow}
+    slow_started=threading.Event();release_slow=threading.Event()
+    original=executor.generate_image
+
+    def gate(job,stop_event):
+        if job['kind']=='master' and job['id']==slow:
+            slow_started.set()
+            assert release_slow.wait(12),'test did not release the slow master'
+        return original(job,stop_event)
+
+    monkeypatch.setattr(executor,'generate_image',gate)
+    try:
+        service.expand_suite(rid,'stream-masters')
+        assert slow_started.wait(3)
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline:
+            in_flight=service.get(rid)
+            if any(o['status']=='done' and o['master_id'] in generated for o in in_flight['outputs']):break
+            time.sleep(.02)
+        else:pytest.fail('The fast approved master did not release its outputs before the slow one finished')
+        assert in_flight['busy']
+        assert next(m for m in in_flight['masters'] if m['id']==slow)['status']=='generating'
+        assert all(o['status']!='done' for o in in_flight['outputs'] if o['master_id']==slow)
+    finally:
+        release_slow.set()
+    run=settled(service,rid)
+    assert run['status']=='completed'
+    assert run['counts']['completed_outputs']==45
+    assert sum(j['kind']=='background_expansion' for j in executor.jobs)==10
+
+
+def test_learning_releases_fast_background_outputs_while_unrelated_background_is_running(runtime,monkeypatch):
+    service,executor,engine=runtime
+    run=baseline(service);rid=run['id'];service.confirm_baseline(rid,1)
+    slow_started=threading.Event();release_slow=threading.Event()
+    gate_lock=threading.Lock();slow=[]
+    original=executor.generate_image
+
+    def gate(job,stop_event):
+        pause=False
+        if job['kind']=='background_expansion':
+            with gate_lock:
+                if not slow:
+                    slow.append(job['id'].removeprefix('background-'));pause=True
+        if pause:
+            slow_started.set()
+            assert release_slow.wait(12),'test did not release the slow background'
+        return original(job,stop_event)
+
+    monkeypatch.setattr(executor,'generate_image',gate)
+    try:
+        service.expand_suite(rid,'stream-backgrounds')
+        assert slow_started.wait(5)
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline:
+            state=engine.document(PREFIX+rid)
+            fast=[o for o in state['outputs'] if o['status']=='done' and
+                  (key:=o.get('background_request',{}).get('operation_id')) and key!=slow[0]]
+            if fast:break
+            time.sleep(.02)
+        else:pytest.fail('The fast background did not release its image before the slow one finished')
+        assert state['busy']
+        assert state['background_operations'][slow[0]]['status']=='generating'
+        assert all(o['status']!='done' for o in state['outputs'] if o.get('background_request',{}).get('operation_id')==slow[0])
+    finally:
+        release_slow.set()
+    run=settled(service,rid)
+    assert run['status']=='completed'
+    assert run['counts']['completed_outputs']==45
+    assert sum(j['kind']=='background_expansion' for j in executor.jobs)==10

@@ -165,7 +165,7 @@ def test_prepare_job_is_offline_and_guide_first_with_real_source_hashes(tmp_path
     assert '微调仅限背景衔接和外部接缝' in job['prompt']
     assert '蓝框' not in job['prompt'] and '白色辅助边带' in job['prompt']
     assert job['background_plan']['version']==3 and job['background_plan']['unmarked_canvas']
-    assert '正文逐字保留："遇到不会的题"' in job['prompt'] and '按钮文字逐字保留："立即体验"' in job['prompt']
+    assert '正文逐字保留：【遇到不会的题】\n' in job['prompt'] and '按钮文字逐字保留：【立即体验】\n' in job['prompt']
     assert '"t1"' not in job['prompt'] and '"cta"' not in job['prompt']
     assert '遇到不会的题' in job['prompt'] and str(tmp_path) not in job['prompt']
     assert background.prepare_job(run,source,raw,1400,340,job['allowed_text'])==job

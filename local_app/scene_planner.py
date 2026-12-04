@@ -73,7 +73,7 @@ def plan_input(r):
             'style':meta['style'],'ip':meta.get('ip_name') or '普通原创初中生',
             'feature_note':r['params'].get('feature_note',''),
             'reference_notes':[reference_note(x) for x in r['params'].get('references',[])],
-            'references':[{'name':x.get('name','参考图'),'purpose':x.get('purpose','legacy'),'note':reference_note(x)} for x in r['params'].get('references',[])]+([{'name':meta['style_reference']['name'],'purpose':'style','note':'、'.join(meta['style_reference']['points'])}] if meta.get('style_reference') else []),
+            'references':[{'name':x.get('name','参考图'),'purpose':x.get('purpose','legacy'),'purposes':x.get('purposes') or [x.get('purpose','legacy')],'note':reference_note(x)} for x in r['params'].get('references',[])]+([{'name':meta['style_reference']['name'],'purpose':'style','note':'、'.join(meta['style_reference']['points'])}] if meta.get('style_reference') else []),
             'screen_ui_mode':cfg.get('screen_ui_mode','conceptual'),
             'font_reference_enabled':cfg.get('font_reference_enabled',True),
             **({'framing_rule':natural_canvas.prompt_rule(cfg['natural_canvas_plan'])} if cfg.get('natural_canvas_plan') else {}),
@@ -105,7 +105,7 @@ def planning_instructions(rules, scoped=False):
               '产品事实为空时只依据确认文案；未给出的功能、数字和承诺不得自行补造。'
               '指定IP时只设计该角色的动作和少量时代配饰，不能编造其性别、年龄、五官或核心服装，外观沿用本轮原版参考。'
               'screen_text只可使用确认资料中明确给出的界面原文；没有则返回空数组。'
-              'references的purpose表示用户确认用途：style仅参考画风，composition仅参考构图，ui提供真实产品界面。'
+              'references 的 purposes 表示同一张图确认的全部用途，要同时遵守；无 purposes 时用 purpose。style 参考画风，composition 参考构图，ui 提供真实产品界面。素材说明保留用户指定的细节。'
               '分配的style.id为reference或builtin-style开头时，本套按所分配的参考风格图及说明设计画风，沿用其配色、笔触、材质和光影；不同套可能分配不同参考图。'
               'legacy表示历史画风与构图综合参考。screen_ui_mode为reference时，设计能呈现真实截图的屏幕位置与朝向，界面细节由上传原图提供，不凭空描述未提供的界面内容，也不把界面文字改作广告标题。'
               '无字体参考时，标题字形可根据当前画风设计；有字体参考时沿用其字形体系。'

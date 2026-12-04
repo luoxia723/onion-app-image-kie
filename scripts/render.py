@@ -88,10 +88,13 @@ def build_create_request(
     resolution: str,
     input_urls: list[str] | None = None,
     model: str = MODEL,
+    canvas_edit: bool = False,
 ) -> urllib.request.Request:
     normalize_resolution(resolution)
-    from kie_model import provider_aspect_ratios, GPT_IMAGE_2, NANO_BANANA_REPAIR
-    if aspect_ratio not in provider_aspect_ratios(model):
+    from kie_model import provider_aspect_ratios, GPT_IMAGE_2, NANO_BANANA_REPAIR, NANO_CANVAS_RATIOS
+    if canvas_edit and model != NANO_BANANA_REPAIR:
+        raise ValueError("canvas edit requires Nano Banana 2.1")
+    if aspect_ratio not in (NANO_CANVAS_RATIOS if canvas_edit else provider_aspect_ratios(model)):
         raise ValueError("unsupported model 1K aspect_ratio")
     if not input_urls:
         raise ValueError("image-to-image requires at least one reference image; no model fallback is allowed")
@@ -177,10 +180,15 @@ def request_json(
     retry_network: bool = True,
     request_timeout: float = 300,
     retry_deadline: float | None = None,
+    before_send=None,
 ) -> dict[str, Any]:
     waits = [1, 3, 9]
+    from kie_pacing import wait_for_request_slot
     for attempt in range(1, max(1, retries) + 1):
         try:
+            if not wait_for_request_slot(req.full_url, retry_deadline):
+                raise KieError(f"{operation} exceeded its query time budget", 3)
+            if before_send is not None:before_send()
             remaining = retry_deadline - time.monotonic() if retry_deadline is not None else request_timeout
             if remaining <= 0:
                 raise KieError(f"{operation} exceeded its query time budget", 3)
@@ -419,9 +427,12 @@ def obtain_result(args, api_base, upload_base, api_key, prompt, reference_paths,
     request=request_fn or request_json
     upload=upload_fn or upload_references
     guard=submission_guard or nullcontext
-    from kie_model import provider_aspect_ratios
+    from kie_model import provider_aspect_ratios, NANO_BANANA_REPAIR, NANO_CANVAS_RATIOS
     model=getattr(args,"image_model",MODEL)
-    if aspect_ratio not in provider_aspect_ratios(model):
+    canvas_edit=getattr(args,"canvas_edit",False)
+    if canvas_edit and model != NANO_BANANA_REPAIR:
+        raise ValueError("canvas edit requires Nano Banana 2.1")
+    if aspect_ratio not in (NANO_CANVAS_RATIOS if canvas_edit else provider_aspect_ratios(model)):
         raise ValueError("unsupported model 1K aspect_ratio")
     task_id = str(state.get("task_id") or "")
     if not task_id:
@@ -431,7 +442,7 @@ def obtain_result(args, api_base, upload_base, api_key, prompt, reference_paths,
         cache = json.loads(Path(cache_path).read_text()) if cache_path and Path(cache_path).is_file() else None
         urls = (upload(upload_base, api_key, reference_paths, args.retries, cache=cache)
                 if cache is not None else upload(upload_base, api_key, reference_paths, args.retries))
-        create_request=build_create_request(api_base,api_key,prompt,aspect_ratio,resolution,urls,**({'model':model} if model!=MODEL else {}))
+        create_request=build_create_request(api_base,api_key,prompt,aspect_ratio,resolution,urls,**({'model':model} if model!=MODEL else {}),**({'canvas_edit':True} if canvas_edit else {}))
         with guard():
             request_body=json.loads(create_request.data)
             reconciliation=state.get('reconciliation')

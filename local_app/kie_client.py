@@ -87,10 +87,10 @@ def _generate(job,key,failed_references,progress):
         return urls
     def request(req,*a,**kw):
         creating='/jobs/createTask' in req.full_url
-        if creating:
+        def before_create():
             if Path(job['stop_marker']).exists():raise RuntimeError('onion_stopped')
             progress('submitting')
-        result=render.request_json(req,*a,**kw)
+        result=render.request_json(req,*a,**kw,**({'before_send':before_create} if creating else {}))
         if creating:progress('generating')
         return result
     @contextmanager

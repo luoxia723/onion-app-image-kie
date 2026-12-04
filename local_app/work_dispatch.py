@@ -47,6 +47,9 @@ class FairImagePool:
     def _changed(self):
         self._revision+=1;self._condition.notify_all()
 
+    def wake(self):
+        with self._condition:self._changed()
+
     def _adjust(self,owner,*,queued=0,running=0):
         values=self._counts.setdefault(owner,{'running':0,'queued':0})
         values['running']+=running;values['queued']+=queued
@@ -124,6 +127,8 @@ class FairImagePool:
             while True:
                 with self._condition:
                     if self._closing and (self._cancel_pending or not self._owners):break
+                    if not self._owners:
+                        self._condition.wait();continue
                     revision=self._revision
                 limit=self._read_limit()
                 with self._condition:
@@ -131,7 +136,7 @@ class FairImagePool:
                     self._last_limit=limit
                     if self._closing and (self._cancel_pending or not self._owners):break
                     if not self._owners or self._active>=limit:
-                        self._condition.wait(.05);continue
+                        self._condition.wait(.5);continue
                     job=self._take()
                 try:self._workers.submit(self._invoke,job)
                 except BaseException as exc:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 import json
 import copy
+import os
 from collections import Counter
 from pathlib import Path
 import random
@@ -36,6 +37,13 @@ STYLES = [
 ]
 BUILTIN_STYLE_REFERENCES=json.loads((ROOT/'config/builtin-style-references.json').read_text(encoding='utf-8'))['references']
 REFERENCE_PURPOSES={'style':'画风参考','composition':'构图参考','ui':'真实 UI 截图','legacy':'画风/构图参考'}
+
+
+def reference_role(ref):
+    uses=ref.get('purposes')
+    if isinstance(uses,list) and uses:
+        return '、'.join(REFERENCE_PURPOSES[p] for p in uses if p in ('style','composition','ui'))
+    return REFERENCE_PURPOSES.get(ref.get('purpose','legacy'),'画风参考')
 
 
 def reference_note(ref):
@@ -130,12 +138,17 @@ def validate(pr, output, *, existing_references=()):
         if isinstance(ref,dict) and (not isinstance(ref.get('purpose','legacy'),str) or ref.get('purpose','legacy') not in REFERENCE_PURPOSES):raise UserError('请选择参考图用途：画风、构图或真实 UI 截图')
         if not isinstance(ref,dict) or not isinstance(ref.get('note',''),str) or len(ref.get('note',''))>200:
             raise UserError('参考图说明最多 200 字')
+        uses=ref.get('purposes')
+        if uses is not None and (not isinstance(uses,list) or not uses or len(uses)>3
+                or any(not isinstance(p,str) or p not in ('style','composition','ui') for p in uses)
+                or len(set(uses))!=len(uses) or ref.get('purpose') not in uses):
+            raise UserError('参考用途不正确')
         points=ref.get('points',[])
         if not isinstance(points,list) or len(points)>6 or any(not isinstance(point,str) or not point.strip() or len(point)>16 for point in points):
             raise UserError('参考图要点最多 6 条，每条 1–16 字')
         if ref.get('purpose','legacy')=='legacy' and not any(old.get('id')==ref.get('id') and old.get('purpose','legacy')=='legacy' for old in existing_references):
             raise UserError('请选择参考图用途：画风、构图或真实 UI 截图')
-    purposes=[ref.get('purpose','legacy') for ref in refs if ref.get('purpose','legacy')!='legacy']
+    purposes=[ref.get('purpose','legacy') for ref in refs if not ref.get('purposes') and ref.get('purpose','legacy')!='legacy']
     if 'style' not in purposes and pr.get('style','random') not in ['random',*(s['name'] for s in STYLES)]:
         raise UserError('指定画风已不在广告画风库，请重新选择')
     if len(purposes)!=len(set(purposes)): raise UserError('每种用途最多上传 1 张参考图')
@@ -143,9 +156,19 @@ def validate(pr, output, *, existing_references=()):
     # If no visual material is selected, make_round binds an explicitly labelled
     # blank ratio canvas. It contributes neither a character nor art direction.
     direction = safe_direction(pr['direction']) if pr.get('direction') else safe_filename((pr.get('s1','') if form!='单图' else pr.get('t1') or pr.get('feature_label') or '学习机图片')[:16])
-    if len(str(output / '工作区/产物/2026-10-29/APP图片' / ('APP_'+direction+'_APP图片_235959') / 'v001' / '喜马拉雅' / ('APP_'+direction+'_APP图片_方案020_图03_v001.jpg'))) > 259:
-        raise UserError('完整保存路径超过 260 字符，请缩短方向名或保存位置')
+    sample_path = output / '工作区/产物/2026-10-29/APP图片' / ('APP_'+direction+'_APP图片_235959') / 'v001' / '喜马拉雅' / ('APP_'+direction+'_APP图片_方案020_图03_v001.jpg')
+    validate_legacy_windows_path(sample_path)
     return direction
+
+
+def validate_legacy_windows_path(candidate):
+    """Keep the native Windows client's legacy compatibility check only.
+
+    POSIX pathconf numbers are not a portable Unicode byte-count rule. The
+    filesystem decides whether the real destination or temporary file is valid.
+    """
+    if os.name == 'nt' and len(str(candidate).encode('utf-16-le')) // 2 > 259:
+        raise UserError('完整保存路径超过 260 字符，请缩短方向名或保存位置')
 
 
 def normalize_form(pr):
@@ -187,7 +210,7 @@ def copy_signature(pr):
     value['font']=pr.get('font') or 'random'
     value['cta_enabled']=pr.get('cta_enabled',True)
     value['cta_overrides']=pr.get('cta_overrides',{})
-    value['references']=[{'id':x.get('id'),'note':x.get('note'),'purpose':x.get('purpose','legacy'),**({'points':x['points']} if x.get('points') else {})} for x in pr.get('references',[])]
+    value['references']=[{'id':x.get('id'),'note':x.get('note'),'purpose':x.get('purpose','legacy'),**({'purposes':x['purposes']} if x.get('purposes') else {}),**({'points':x['points']} if x.get('points') else {})} for x in pr.get('references',[])]
     return hashlib.sha256(json.dumps(value,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
 
 
@@ -368,7 +391,7 @@ def make_round(pr,task_id,cache,concurrency,simulation,*,defer_planning=False,as
                     ref=meta['style_reference']
                     refs.append({'path':str(ROOT/ref['path']),'purpose':'style','builtin_style':True,
                                  'role':'内置画风参考：'+'、'.join(ref['points'])+'；仅参考画风、色彩、材质与光线，不复制图中人物、品牌标识、界面、文字、字形和排版'})
-                if not from_upload:refs.extend({'path':x['path'],'purpose':x.get('purpose','legacy'),'role':REFERENCE_PURPOSES[x.get('purpose','legacy')]+('：'+reference_note(x) if reference_note(x).strip() else '')} for x in pr.get('references',[]))
+                if not from_upload:refs.extend({'path':x['path'],'purpose':x.get('purpose','legacy'),'role':reference_role(x)+('：'+reference_note(x) if reference_note(x).strip() else '')} for x in pr.get('references',[]))
                 if p.get('learning_rule'):
                     refs.append({'path':p['sample_reference']['path'],'purpose':'layout_sample','role':'已确认版位样图：仅参考人物与文字区域的相对位置、留白、主体占比和模块排布。样图旧文案由本张确认文字替换；人物、场景、配色和画风沿用本套首模板，不照搬样图的旧创意。'})
                 for j,ref in enumerate(refs,1): ref['label']='参考图'+str(j)
@@ -426,7 +449,7 @@ def compile_plans(r,result,*,apply=True):
         prompts=[]
         extra=r['params'].get('feature_note','')
         first=next(s for s in group if s['idx']==1)
-        notes=[ref['label']+'用于'+REFERENCE_PURPOSES.get(x.get('purpose','legacy'),'画风参考')+('，'+reference_note(x) if reference_note(x).strip() else '') for ref,x in zip([a for a in first['refs'] if not a.get('builtin_style') and (a.get('purpose') in REFERENCE_PURPOSES or a.get('role','').startswith('风格/构图'))],r['params'].get('references',[]))]
+        notes=[ref['label']+'用于'+reference_role(x)+('，'+reference_note(x) if reference_note(x).strip() else '') for ref,x in zip([a for a in first['refs'] if not a.get('builtin_style') and (a.get('purpose') in REFERENCE_PURPOSES or a.get('role','').startswith('风格/构图'))],r['params'].get('references',[]))]
         scoped=cfg.get('prompt_context_version')=='per_image_v1'
         direction['base_prompt_rule']=positive_prompt.paragraph(direction['base_prompt_rule'],'' if scoped else extra,*notes)
         direction['branch_prompt_rule']=positive_prompt.paragraph(direction['branch_prompt_rule'],'' if scoped else extra)

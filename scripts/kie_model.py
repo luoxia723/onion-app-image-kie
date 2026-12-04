@@ -19,6 +19,10 @@ ASPECT_RATIOS = {
 GPT_IMAGE_2 = "gpt-image-2-image-to-image"
 GPT_IMAGE_26_FLARE = "gpt-image-2-6/flare-image-to-image"
 NANO_BANANA_REPAIR = "nano-banana-2-1"
+# The canvas-edit workflow uses the documented general KIE aspect ratios.
+# Do not broaden typography repair: it relies on measured native geometry.
+NANO_CANVAS_RATIOS = frozenset(("1:1","2:3","3:2","1:4","4:1","3:4","4:3","4:5","5:4",
+                                "1:8","8:1","9:16","16:9","21:9"))
 # Native 1K canvases verified on KIE, including its pixel rounding.
 NANO_REPAIR_SIZES = {
     "1:1": (1024, 1024), "4:5": (928, 1152), "5:4": (1152, 928),

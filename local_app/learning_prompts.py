@@ -23,7 +23,7 @@ LIMITS = {'t1':1000,'cta':1000,'feature_label':1000,'extra_heading':1000,
           'extra_description':1000,'feature_note':200,'product_facts':20000}
 FONT_REFERENCE_PURPOSE = (
     '只参考字形比例、笔画粗细、描边层次、字色搭配和主次字号关系，正文和标题使用同一套字体风格；'
-    '不继承参考原文或整图画风，按本次给定原文排字'
+    '不继承参考原文，排字以本次确认原文为准'
 )
 
 
@@ -147,9 +147,11 @@ def _reference_prompt(bindings):
     for row in bindings:
         role=roles.get(row['kind'])
         if row['kind']=='registered_reference':
-            role={'style':'只参考美术语言，不复制原图人物或广告字',
-                  'composition':'只参考空间和阅读布局，不复制原图文字',
-                  'ui':'只参考真实界面的结构与可见内容，不编造产品功能'}.get(row.get('registered_purpose'),'只参考其视觉内容')
+            allowed={'style':'参考美术语言，不复制原图人物或广告字',
+                     'composition':'参考空间和阅读布局，不复制原图文字',
+                     'ui':'参考真实界面的结构与可见内容，不编造产品功能'}
+            uses=row.get('registered_purposes') or [row.get('registered_purpose')]
+            role='；'.join(allowed[p] for p in uses if p in allowed) or '参考其视觉内容'
             details=[row.get('note',''),*row.get('points',[])]
             if any(details):role+='；素材描述：'+_quoted('；'.join(x for x in details if x))
         descriptions.append('参考图'+str(row['slot'])+'：'+role+'。')
@@ -158,13 +160,39 @@ def _reference_prompt(bindings):
 
 def _content_prompt(mode,allowed):
     if mode=='pure':return '不排广告正文、CTA文字或按钮。'
-    text='正文逐字写：'+_quoted(allowed['t1'])+'。'
-    text+='按原顺序呈现全文及标点，允许按语意换行。空间较紧时重排或等比缩小整个字块，保留后半句和末尾标点。'
+    text='正文逐字写：'+('【'+allowed['t1']+'】')+'\n'
+    text+='【】只标记文案边界，不画这两个符号。逐字照抄【】内的原文，可按语意换行。空间较紧时重排或等比缩小整个字块，保留完整正文。'
     if mode=='copy_cta':
-        text+='独立按钮逐字写：'+_quoted(allowed['cta'])+'。按钮外框、投影完整可见。'
+        text+='\n独立按钮逐字写：'+('【'+allowed['cta']+'】')+'\n'
+        text+='按钮逐字照抄【】内原文。按钮外框、投影完整可见。'
     else:
         text+='不画CTA、按钮形状或额外下载引导；正文自己包含的“下载”等字照常保留。'
     return text+'正文优先清晰，与主体分区安排，不遮住脸、手或关键物体。只使用这些广告文字。'
+
+
+def workbench_creative_prompt(entry):
+    """Show the actual editable part, excluding the authoritative copy block."""
+    base=entry.get('workbench_base_prompt',entry['prompt'])
+    lines=base.splitlines()
+    for i,line in enumerate(lines):
+        if not line.startswith('正文逐字写：'):continue
+        end=next((j for j in range(i,min(i+6,len(lines))) if lines[j].endswith('只使用这些广告文字。')),None)
+        if end is not None:del lines[i:end+1]
+        elif '保留后半句和末尾标点' in line:del lines[i]
+        break
+    base='\n'.join(lines)
+    for legacy in ('不继承参考原文或整图画风，按本次给定原文排字',
+                   '不继承参考原文、参考图里的任何标点或整图画风，按本次给定原文排字'):
+        base=base.replace(legacy,'只参考字体样式，排字以本次确认原文为准')
+    return base.strip()
+
+
+def workbench_redraw_prompt(entry, instruction='', *, creative_prompt=None):
+    base=workbench_creative_prompt(entry) if creative_prompt is None else creative_prompt
+    if instruction:
+        base+='\n本次局部修改要求（只调整画面表现，不能修改已确认文字、版位尺寸或品牌规则）：'+_quoted(instruction)
+    return (base+'\n最终文字仍以以下已确认值为准：\n'
+            +_content_prompt(entry['content_mode'],entry['allowed_text']))
 
 
 def _brand_space_prompt(zones,mode):
@@ -214,7 +242,7 @@ def _visual(visual):
             'ui':'仅约束真实UI的结构和可见内容，不继承广告正文；不要凭空编造UI能力',
         }
         bindings.append(dict(kind='registered_reference',reference_id=reference.get('id'),purpose=descriptions.get(purpose,'仅参考已登记用途，不继承旧广告文字'),
-                             registered_purpose=purpose,note=reference.get('note') or '',points=reference.get('points') or []))
+                             registered_purpose=purpose,registered_purposes=reference.get('purposes'),note=reference.get('note') or '',points=reference.get('points') or []))
     if source=='reference' and not any(r.get('registered_purpose')=='style' for r in bindings):missing.append('style_reference')
     # This catalog is local metadata only; no image fetch or provider import.
     font_id=visual.get('font_id')
@@ -337,7 +365,7 @@ def build(plan,model=None):
         # Once approved, the baseline is the sole scene/identity/style image.
         # Resending a full style poster can reintroduce its people/copy/CTA.
         # Genuine UI and glyph references retain their narrowly scoped roles.
-        auxiliaries=[copy.deepcopy(r) for r in visual_bindings if r.get('registered_purpose')=='ui']
+        auxiliaries=[copy.deepcopy(r) for r in visual_bindings if r.get('registered_purpose')=='ui' or 'ui' in (r.get('registered_purposes') or [])]
         reference_bindings=_numbered([confirmed]+auxiliaries+([font] if font and mode!='pure' else []))
         zones=_logo_zones(plan,pids,crops)
         prompt='根据参考图1重新构图，制作一张'+ratio+'广告图，保持原有主体身份、人数、画风和主题，允许调整姿态与机位。\n'+_framing_prompt(framing)+'\n'+_content_prompt(mode,allowed)+'\n'+common_rules

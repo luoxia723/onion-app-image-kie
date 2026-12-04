@@ -61,7 +61,7 @@ class DeliveryMixin:
         return dict(next_version=None if old else f"v{max([p['v'] for p in t['pkgs']] or [0])+1:03d}",package_id=old['id'] if old else None)
 
 
-    def package_work(self,tid,index,ready_only=False,logo_asset_id=None,suite_number=None,reviewed_versions=None):
+    def package_work(self,tid,index,ready_only=False,logo_asset_id=None,suite_number=None,reviewed_versions=None,delivery_keys=None):
         with self.lock:
             if self.maintenance_active:raise UserError('正在进行本机数据维护，请稍后保存')
             original=self.task(tid)
@@ -69,9 +69,22 @@ class DeliveryMixin:
             r=self.round(t,index)
             selected=ximalaya.placements(r['params'])
             only_ximalaya=ximalaya.only(r['params'])
-            if reviewed_versions is not None and only_ximalaya and suite_number is None:
+            if delivery_keys is not None:
+                if suite_number is not None or logo_asset_id is not None or ready_only or not isinstance(delivery_keys,list) or not delivery_keys or any(not isinstance(key,str) for key in delivery_keys) or len(set(delivery_keys))!=len(delivery_keys):
+                    raise UserError('请选择有效的完整成品套图',409)
+                keys=set(delivery_keys)
+                all_keys={selection_key(ximalaya.selection_pid(r,slot['pid']),slot['set']) for slot in r['slots']}
+                if not keys<=all_keys:raise UserError('选择的版位不属于当前批次',409)
+                # Freeze delivery selection on a copy. Exporting is not adoption.
+                r['sel']={key:True for key in keys}
+                r['adopted_versions']={key:{slot['id']:slot['att'] for slot in r['slots']
+                    if selection_key(ximalaya.selection_pid(r,slot['pid']),slot['set'])==key} for key in keys}
+                versions={name:version for group in r['adopted_versions'].values() for name,version in group.items()}
+                require_reviewed_versions(reviewed_versions,versions)
+                if not self.delivery_state(t,r)['can_export']:raise UserError('所选套图尚未完成或已更新，请重新查看当前成品',409)
+            elif reviewed_versions is not None and only_ximalaya and suite_number is None:
                 raise UserError('请在对应套图中选中全部成品后导出',409)
-            if suite_number is not None:
+            if delivery_keys is None and suite_number is not None:
                 if type(suite_number) is not int or not selected or ready_only or logo_asset_id is not None:
                     raise UserError('整套下载范围不正确')
                 slots=[slot for slot in r['slots'] if slot['set']==suite_number and slot['pid'] in selected]
@@ -84,7 +97,7 @@ class DeliveryMixin:
                 r['sel']={key:True};r['adopted_versions']={key:versions}
                 if only_ximalaya:
                     self.round(original,index).update(sel=copy.deepcopy(r['sel']),adopted_versions=copy.deepcopy(r['adopted_versions']))
-            elif selected and not only_ximalaya:
+            elif delivery_keys is None and selected and not only_ximalaya:
                 excluded=set(self.delivery_state(t,r)['incomplete_keys']) if ready_only else set()
                 expected={}
                 for slot in r['slots']:
@@ -98,7 +111,8 @@ class DeliveryMixin:
         layered=any('delivery_logo_asset_id' in s for s in sl)
         from .safety import require_space
         require_space(t['output_dir'],sum(Path(s['jpeg']).stat().st_size for s in sl)*2)
-        excluded=self.delivery_state(t,self.round(t,index))['incomplete_keys'] if ready_only else []
+        excluded=(sorted(all_keys-keys) if delivery_keys is not None else
+                  self.delivery_state(t,self.round(t,index))['incomplete_keys'] if ready_only else [])
         old=self.valid_package(t,fp)
         if old and Path(old['path']).is_file():
             t['downloaded']=not excluded;t['downloaded_at']=time.time();t['last_exported_package_id']=old['id'];self.commit_package(tid,t,None,index,fp,excluded)
@@ -135,7 +149,7 @@ class DeliveryMixin:
                 base=s['source_versions'][s['ximalaya_source']]
                 records[-1]['ximalaya_base']=dict(image_id=s['ximalaya_source'],image_version=base['att'],sha256=base['sha256'])
         atomic(delivery/'交付清单.json',dict(version=v,task_name=t['pkg'],simulation=self.round(t,index)['simulation'],images=records,fingerprint_schema=3 if layered else 2,
-            placement_rules=self.placement_rules(t,self.round(t,index)),export_scope='ready_selected' if excluded else 'all_selected',excluded_suites=excluded))
+            placement_rules=self.placement_rules(t,self.round(t,index)),export_scope=('completed_groups' if delivery_keys is not None else 'ready_selected' if excluded else 'all_selected'),excluded_suites=excluded))
         name=f"APP_{t['direction']}_APP图片_交付包_{v}.zip"
         zpath=vr/'06_打包'/name
         tmp=zpath.with_suffix('.tmp')
@@ -186,10 +200,10 @@ class DeliveryMixin:
             t['downloaded']=t['ri']==index and not excluded and delivery['fingerprint']==source_fp
             self.persist(t)
 
-    def package(self,tid,index,ready_only=False,logo_asset_id=None,suite_number=None,reviewed_versions=None):
+    def package(self,tid,index,ready_only=False,logo_asset_id=None,suite_number=None,reviewed_versions=None,delivery_keys=None):
         with self.lock:guard=self.package_locks.setdefault(tid,threading.Lock())
         with guard:
-            try:return self.package_work(tid,index,ready_only,logo_asset_id,suite_number,reviewed_versions)
+            try:return self.package_work(tid,index,ready_only,logo_asset_id,suite_number,reviewed_versions,delivery_keys)
             finally:
                 with self.lock:
                     t=self.tasks.get(tid)

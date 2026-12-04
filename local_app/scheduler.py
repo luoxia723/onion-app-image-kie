@@ -30,13 +30,9 @@ class SchedulerMixin:
     def dispatch_tick(self):
         with self.lock:
             if self.maintenance_active:return
-            from .safety import require_space
-            try:require_space(self.settings.output,self.settings.concurrency*16*1024*1024)
-            except Exception as exc:
-                self.last_scheduler_error={'message':getattr(exc,'message','磁盘检查未完成'),'at':time.time()};return
-            if self.last_scheduler_error and self.last_scheduler_error.get('kind')!='scheduler':self.last_scheduler_error=None
-            if self.throttle<20 and time.time()>=self.next_throttle_recovery:
+            if self.throttle<self.image_worker_limit and time.time()>=self.next_throttle_recovery:
                 self.throttle+=1;self.next_throttle_recovery=time.time()+30
+                self.pool.wake()
             queues={}
             tasks=list(self.tasks.values())
             ids=[t["id"] for t in tasks]
@@ -66,6 +62,12 @@ class SchedulerMixin:
             if self.last_dispatched in order:
                 i=order.index(self.last_dispatched)+1;order=order[i:]+order[:i]
             limit=min(self.throttle,self.settings.concurrency)
+            if not order or len(self.running)>=limit or time.time()<self.next_submit:return
+            from .safety import require_space
+            try:require_space(self.settings.output,self.settings.concurrency*16*1024*1024)
+            except Exception as exc:
+                self.last_scheduler_error={'message':getattr(exc,'message','磁盘检查未完成'),'at':time.time()};return
+            if self.last_scheduler_error and self.last_scheduler_error.get('kind')!='scheduler':self.last_scheduler_error=None
             while order and len(self.running)<limit and time.time()>=self.next_submit:
                 tid=order.pop(0);t,r,s=queues[tid].pop(0)
                 s.update(state='generating',stage='uploading',t0=time.time()*1000)

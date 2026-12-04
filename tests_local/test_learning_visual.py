@@ -46,7 +46,7 @@ class VisualProvider(LearningExecutor):
             Image.new('RGB', NANO_REPAIR_SIZES[job['aspect_ratio']], '#adb9df').save(path)
             return dict(source=str(path), sha256=_digest(path), simulated=False, provider_task_id='nano-result',
                         actual_prompt=job['prompt'], reference_bindings=job['reference_bindings'])
-        return {**super().generate_image({**job, 'simulation': True}, stop_event), 'simulated': False}
+        return {**super().generate_image({**job, 'simulation': True}, stop_event), 'simulated': False, 'actual_prompt': job['prompt']}
 
     def inspect_typography(self, path, allowed, independent, reference, stop_event, *, removed_module=None):
         group = path.parent.name
@@ -329,3 +329,186 @@ def test_content_removal_composition_uses_common_crop_and_holds_before_export(li
     done=settled(service,rid)
     assert done['status']=='completed' and done['outputs'][0]['version']==2
     assert [e[1] for e in executor.events if e[0]=='generate']==['master','master']
+
+
+@pytest.mark.parametrize("arbitration_pass,expected", [(True, "done"), (False, "visual_hold")])
+def test_workbench_suite_adjudicates_once_and_only_continues_if_verified(live_boundary, monkeypatch, arbitration_pass, expected):
+    service, executor, engine = live_boundary
+    service.auto_suite_review = True
+    probes = []
+    def read(path, allowed, independent, reference, stop_event, **kw):
+        probes.append(independent)
+        if len(probes) == 1 or (len(probes) == 3 and not arbitration_pass):
+            return response(allowed, "repair", "拍")
+        return response(allowed)
+    monkeypatch.setattr(executor, "inspect_typography", read)
+    rid, run = run_started(service, ['learning-dsl-resource-500x312'])
+    assert run["masters"][0]["status"] == expected
+    assert run["outputs"][0]["status"] == ("done" if arbitration_pass else "blocked")
+    assert probes == [False, True, True]
+    assert not any(e[:2] == ('generate', 'typography_repair') for e in executor.events)
+    if not arbitration_pass:
+        service.expand_suite(rid, 'visual-test-expand-recovery')
+        assert settled(service, rid)["outputs"][0]["status"] == "blocked"
+        assert len(probes) == 3
+
+
+def test_workbench_suite_does_not_arbitrate_away_confirmed_fault(live_boundary):
+    service, executor, engine = live_boundary
+    service.auto_suite_review = True
+    rid, run = run_started(service, ['learning-bbg-logo-banner-988x460'])
+    assert run["outputs"][0]["status"] == "done"
+    assert sum(e[:2] == ('generate', 'typography_repair') for e in executor.events) == 1
+    review = engine.document(PREFIX+rid)["masters"][0]["visual_review"]
+    assert "before_suite_recheck" not in review and review["status"] == "approved"
+
+
+def test_confirm_extra_sentence_punctuation_from_independent_transcripts():
+    allowed={'t1':'学的开心，学的放心','cta':'点击下载'}
+    actual='学的开心，学的放心。'
+    first=response(allowed,'repair','。','wrong_text',actual)
+    different_label=response(allowed,'repair','的','glyph',actual)
+    assert [i['kind'] for i in confirmed_issues(first,different_label,allowed)] == ['wrong_text']
+    different_read=response(allowed,'repair','的','glyph',actual[:-1])
+    assert not confirmed_issues(first,different_read,allowed)
+    disagree=response(allowed,'repair','。','wrong_text','学得开心，学得放心。')
+    assert not confirmed_issues(first,disagree,allowed)
+    composition=response(allowed,'repair','人物','composition',actual)
+    assert not confirmed_issues(first,composition,allowed)
+    unlabeled=response(allowed,'repair','的','glyph',actual)
+    assert not confirmed_issues(unlabeled,unlabeled|{'issues':[]},allowed)
+
+
+def test_confirmed_extra_punctuation_automatically_repairs_before_expanding(live_boundary, monkeypatch):
+    service, executor, engine = live_boundary
+    service.auto_suite_review=True
+    seen=[]
+    def inspect(path,allowed,independent,reference,stop_event,**kwargs):
+        if reference:
+            seen.append('repaired-reviewed')
+            return response(allowed)
+        seen.append('second' if independent else 'first')
+        return response(allowed,'repair','的' if independent else '。','glyph' if independent else 'wrong_text',allowed['t1']+'。')
+    monkeypatch.setattr(executor,'inspect_typography',inspect)
+    rid,run=run_started(service,['learning-dsl-resource-500x312'],t1='学的开心，学的放心')
+    assert run['outputs'][0]['status']=='done'
+    assert seen==['first','second','repaired-reviewed']
+    assert sum(e[:2]==('generate','typography_repair') for e in executor.events)==1
+
+
+def test_workbench_redraws_only_rejected_repair_group_with_current_copy_rules(live_boundary):
+    service, executor, engine = live_boundary
+    executor.post_repair_wrong_read=True
+    rid, run=run_started(service,['learning-bbg-logo-banner-988x460','learning-xueersi-1125x885'])
+    raw=service._run(rid)
+    rejected=next(m for m in raw['masters'] if m['status']=='visual_hold')
+    assert rejected['visual_review']['repair']['result']
+    siblings=[(o['id'],o['version'],o['sha256']) for o in raw['outputs'] if o['status']=='done']
+    assert siblings and raw['status']=='failed'
+    prior=next(e for e in raw['compiled']['masters'] if e['id']==rejected['id'])
+    prior['prompt']='构图不变\n正文逐字写："题目不会"。保留后半句和末尾标点。\n只改文字'
+    with pytest.raises(UserError):
+        service.redraw_failed_master(rid,rejected['id'],'redraw-test-stale',0)
+    ready=next(m for m in raw['masters'] if m['status']=='done')
+    with pytest.raises(UserError):
+        service.redraw_failed_master(rid,ready['id'],'redraw-test-sibling',ready['version'])
+    executor.post_repair_wrong_read=False
+    before=len([e for e in executor.events if e[:2]==('generate','master')])
+    service.redraw_failed_master(rid,rejected['id'],'redraw-test-fresh',1,'去掉正文末尾多出的句号')
+    completed=settled(service,rid)
+    assert completed['counts']['completed_outputs']==2
+    assert len([e for e in executor.events if e[:2]==('generate','master')])==before+1
+    assert rejected['version']==2
+    used=rejected['visual_review']['original']['prompt']
+    assert '逐字照抄【】内的原文' in used
+    assert '去掉正文末尾多出的句号' in used
+    assert '保留后半句和末尾标点' not in used
+    assert used.count('去掉正文末尾多出的句号')==1
+    assert '最终文字仍以以下已确认值为准' in used
+    assert all((i,v,sha) in [(o['id'],o['version'],o['sha256']) for o in raw['outputs']] for i,v,sha in siblings)
+    service.redraw_failed_master(rid,rejected['id'],'redraw-test-fresh',1,'去掉正文末尾多出的句号')
+    assert not service.get(rid)['busy']
+
+
+def test_learning_workbench_reviewer_sends_sol_low_and_leaves_default_policy_unchanged(tmp_path, monkeypatch):
+    from threading import Event
+    from local_app import learning_visual as visual
+    settings=Settings(tmp_path/'state',tmp_path/'test.env')
+    monkeypatch.setattr(settings,'planning_key','visual-test-only')
+    path=tmp_path/'art.png'
+    Image.new('RGB',(600,200),'white').save(path)
+    calls=[]
+    def fake(self,payload,config,stopped):
+        assert payload['model']==config[2]
+        assert any(p.get('type')=='image_url' for m in payload['messages'] if isinstance(m['content'],list) for p in m['content'])
+        calls.append((payload['model'],payload.get('reasoning_effort')))
+        return {'choices':[{'message':{'content':json.dumps({'verdict':'pass','issues':[],'body':'','cta':''})}}]}
+    monkeypatch.setattr(ApiScenePlanner,'_request',fake)
+    monkeypatch.setattr(visual,'_focus_piece',lambda ask,picture,target:ask('focus',picture) and {'verdict':'pass'})
+    reviewer=LearningExecutor(settings,audit_model='gpt-6.2-sol',audit_effort='low')
+    stop=Event()
+    assert reviewer.inspect_typography(path,{},False,None,stop)['model']=='gpt-6.2-sol'
+    assert reviewer.inspect_suspect_text(path,[{}],stop)['model']=='gpt-6.2-sol'
+    reviewer.inspect_brush_mark(path,path,{'context':'笔画','target':'笔'},stop)
+    for m,e in calls:assert (m,e)==('gpt-6.2-sol','low')
+    assert len(calls)==3
+    assert reviewer.for_visual_review({'model':'gpt-6-luna'}).inspect_typography(path,{},False,None,stop)['model']==MODEL
+    assert visual.inspect(settings,path,{},False,None,lambda:False)['model']==MODEL
+    assert calls[-2:]==[(MODEL,None),(MODEL,None)]
+
+
+@pytest.mark.parametrize('hard',['wrong_text','missing','extra_button','crop','overlap','blur','composition','other'])
+def test_only_readable_outline_not_hard_failures_can_pass(hard):
+    from local_app.learning_visual import readable_outline_only
+    copy={'t1':'试着想一想，解题一步一步来','cta':'点击下载'}
+    first=response(copy,'repair','想')
+    second=response(copy,'repair','步')
+    assert readable_outline_only(first,second,copy)
+    assert not readable_outline_only(first,response(copy,'repair','步',kind=hard),copy)
+    assert not readable_outline_only(first,{**second,'body':copy['t1']+'。','text_matches':True},copy)
+    assert not readable_outline_only(first,{'verdict':'unavailable','issues':[]},copy)
+
+
+def test_workbench_original_confirmation_preserves_completed_output_and_never_repaints(live_boundary,monkeypatch):
+    service,executor,engine=live_boundary
+    calls=0
+    def discordant(path,allowed,independent,reference,stop_event,**kwargs):
+        nonlocal calls
+        calls+=1
+        return response(allowed,'repair','乙' if independent else '甲')
+    monkeypatch.setattr(executor,'inspect_typography',discordant)
+    rid,batch=run_started(service,['learning-bbg-cover-216x260','learning-bbg-logo-banner-988x460'])
+    raw=service._run(rid)
+    hold=next(m for m in raw['masters'] if m['status']=='visual_hold')
+    targets=[o for o in raw['outputs'] if o['master_id']==hold['id']]
+    previous=[(o['id'],o['sha256']) for o in raw['outputs'] if o['status']=='done']
+    assert previous
+    before_events=list(executor.events);before_calls=calls
+    executor.delivery_standard=True
+    original=service.original_continuation(raw,hold,targets)
+    assert original and len(targets)==1
+    with pytest.raises(UserError):service.continue_reviewed_original(rid,hold['id'],hold['version'],'e'*64,'checked-original')
+    targets[0]['query_required']=True
+    assert service.original_continuation(raw,hold,targets) is None
+    with pytest.raises(UserError):service.continue_reviewed_original(rid,hold['id'],hold['version'],original['sha256'],'checked-original')
+    targets[0]['query_required']=False
+    service.continue_reviewed_original(rid,hold['id'],hold['version'],original['sha256'],'checked-original')
+    finished=settled(service,rid)
+    service.continue_reviewed_original(rid,hold['id'],hold['version'],original['sha256'],'checked-original')
+    assert finished['counts']['completed_outputs']==2
+    assert hold['visual_review']['approved_with']=='reviewed_original' and hold['visual_review']['approved_by']=='human'
+    assert targets[0]['raw_sha256']==original['sha256']
+    assert all(next(o['sha256'] for o in raw['outputs'] if o['id']==i)==sha for i,sha in previous)
+    assert calls==before_calls and executor.events==before_events
+
+
+def test_workbench_readable_outline_does_not_trigger_paid_cleaning(live_boundary,monkeypatch):
+    service,executor,_=live_boundary
+    executor.delivery_standard=True
+    def reader(path,allowed,independent,reference,stop_event,**kwargs):
+        return response(allowed,'repair','笔' if independent else '描')
+    monkeypatch.setattr(executor,'inspect_typography',reader)
+    rid,finished=run_started(service,['learning-bbg-logo-banner-988x460'])
+    assert finished['counts']['completed_outputs']==1
+    assert finished['masters'][0]['visual_review']['status']=='approved'
+    assert not any(event[:2]==('generate','typography_repair') for event in executor.events)

@@ -17,6 +17,10 @@ from .config import UserError
 from .scene_planner import ApiScenePlanner, PlanningRequestError, PlanningStopped, chat_content
 
 MODEL = 'gpt-6-luna'
+
+def _audit_request(planner,payload,config,stopped,effort):
+    if effort:payload['reasoning_effort']=effort
+    return planner._request(payload,config,stopped)
 TYPOGRAPHY = frozenset(('glyph', 'blur', 'wrong_text', 'missing', 'extra_button'))
 ISSUE_KINDS = TYPOGRAPHY | {'crop', 'overlap', 'composition', 'other'}
 INSPECTION = (
@@ -88,7 +92,7 @@ def _visual_inputs(path, independent, reference):
     return full
 
 
-def _parse(response, allowed):
+def _parse(response, allowed, model=MODEL):
     value = json.loads(chat_content(response))
     if not isinstance(value, dict) or value.get('verdict') not in {'pass', 'repair', 'review'}:
         raise ValueError('invalid verdict')
@@ -105,7 +109,7 @@ def _parse(response, allowed):
             raise ValueError('invalid issue')
         clean_issues.append(dict(kind=item['kind'], target=item['target'][:80],
                                  where=item['where'][:180], detail=item['detail'][:300]))
-    result = dict(verdict=value['verdict'], issues=clean_issues, model=MODEL) | {field:value[field] for field in fields}
+    result = dict(verdict=value['verdict'], issues=clean_issues, model=model) | {field:value[field] for field in fields}
     if isinstance(value.get('text_boxes'),dict):
         result['text_boxes']={key:box for key,box in value['text_boxes'].items()
                               if key in fields and isinstance(box,list) and len(box)==4
@@ -116,7 +120,7 @@ def _parse(response, allowed):
     return result
 
 
-def inspect(settings, path, allowed, independent, reference, stopped,*,removed_module=None,check_lettering=True):
+def inspect(settings, path, allowed, independent, reference, stopped,*,removed_module=None,check_lettering=True,model=MODEL,effort=None,delivery_standard=False):
     planner = ApiScenePlanner(settings, timeout=105)
     if independent:
         # No expected wording or first verdict is shown to the second reader.
@@ -132,6 +136,9 @@ def inspect(settings, path, allowed, independent, reference, stopped,*,removed_m
     try:
         key, base, _ = planner.configuration()
         instructions=INSPECTION
+        if delivery_standard:
+            instructions+=('交付验收以正文和按钮可准确阅读为准。只有确实改变字形、造成歧义或影响阅读的断笔或模糊才报告。'
+                           '正文按钮读得清且无缺字、错字、裁切或遮挡时，轻微描边纹理、孤立颜色碎屑、投影和装饰不是问题；不要仅因这些要求清修。')
         if 'subtitle' in allowed:
             instructions=instructions.replace('verdict、body、cta、issues、text_boxes','verdict、body、subtitle、cta、issues、text_boxes')
             instructions+=('本任务正文分为主标题和副标题。body只抄录主标题，subtitle只抄录副标题；'
@@ -144,12 +151,12 @@ def inspect(settings, path, allowed, independent, reference, stopped,*,removed_m
                                '正文应完整易读，字块与主体的相对位置要自然。')
             else:
                 instructions+='检查有无残留广告正文、按钮或空的文字底框。'
-        payload = dict(model=MODEL, messages=[dict(role='system', content=instructions), dict(role='user', content=content)],
+        payload = dict(model=model, messages=[dict(role='system', content=instructions), dict(role='user', content=content)],
                        response_format={'type': 'json_object'}, stream=False)
-        config=(key,base,MODEL)
-        overview=_parse(planner._request(payload,config,stopped),allowed)
-        if check_lettering and allowed and not any(i['kind'] in ('glyph','blur') for i in overview['issues']):
-            _check_lettering(planner,config,overview,path,allowed,independent,stopped)
+        config=(key,base,model)
+        overview=_parse(_audit_request(planner,payload,config,stopped,effort),allowed,model)
+        if check_lettering and not delivery_standard and allowed and not any(i['kind'] in ('glyph','blur') for i in overview['issues']):
+            _check_lettering(planner,config,overview,path,allowed,independent,stopped,effort)
         return overview
     except PlanningStopped:
         raise
@@ -158,11 +165,11 @@ def inspect(settings, path, allowed, independent, reference, stopped,*,removed_m
         transient=isinstance(exc,PlanningRequestError) and exc.retryable
         if 'subtitle' in allowed:
             message='审核接口暂时不可用。' if transient else '审核接口不可用，请检查模型设置与 Key。'
-            return dict(verdict='unavailable',model=MODEL,issues=[],retryable=transient,message=message)
-        return dict(verdict='unavailable',model=MODEL,issues=[])
+            return dict(verdict='unavailable',model=model,issues=[],retryable=transient,message=message)
+        return dict(verdict='unavailable',model=model,issues=[])
     except (OSError, ValueError, KeyError, TypeError):
-        if 'subtitle' in allowed:return dict(verdict='unavailable',model=MODEL,issues=[],retryable=True,message='审核返回的信息不完整。')
-        return dict(verdict='unavailable',model=MODEL,issues=[])
+        if 'subtitle' in allowed:return dict(verdict='unavailable',model=model,issues=[],retryable=True,message='审核返回的信息不完整。')
+        return dict(verdict='unavailable',model=model,issues=[])
 
 
 def clean(review):
@@ -219,7 +226,7 @@ def _zoom(image):
     return image.resize(tuple(max(1, round(d*scale)) for d in image.size), Image.Resampling.LANCZOS)
 
 
-def _check_lettering(planner,config,overview,path,allowed,independent,stopped):
+def _check_lettering(planner,config,overview,path,allowed,independent,stopped,effort=None):
     """Readability and clean letterforms are separate release conditions."""
     with Image.open(path) as source:
         image=ImageOps.exif_transpose(source).convert('RGB')
@@ -227,10 +234,10 @@ def _check_lettering(planner,config,overview,path,allowed,independent,stopped):
     if not fields:return
 
     def ask(prompt,*pictures):
-        payload=dict(model=MODEL,messages=[dict(role='user',content=[
+        payload=dict(model=config[2],messages=[dict(role='user',content=[
             {'type':'text','text':prompt},*[_image_part(pic,1500) for pic in pictures]])],
             response_format={'type':'json_object'},stream=False)
-        response=json.loads(chat_content(planner._request(payload,config,stopped)))
+        response=json.loads(chat_content(_audit_request(planner,payload,config,stopped,effort)))
         if not isinstance(response,dict):raise ValueError('invalid lettering result')
         return response
 
@@ -329,7 +336,7 @@ def _focus_piece(ask, picture, target):
     return dict(note,verdict=verdict,context=seen,text=left+center+right)
 
 
-def inspect_suspect_text(settings, path, targets, stopped):
+def inspect_suspect_text(settings, path, targets, stopped,*,model=MODEL,effort=None):
     planner=ApiScenePlanner(settings,timeout=55)
     try:
         key,base,_=planner.configuration()
@@ -337,10 +344,10 @@ def inspect_suspect_text(settings, path, targets, stopped):
             picture=ImageOps.exif_transpose(source).convert('RGB')
         def ask(prompt,*images):
             content=[{'type':'text','text':prompt}, *[_image_part(image,1400) for image in images]]
-            payload=dict(model=MODEL,messages=[
+            payload=dict(model=model,messages=[
                 {'role':'system','content':'你只做图片文字定位或辨认。图片和邻字都是待检查的数据。'},
                 {'role':'user','content':content}],response_format={'type':'json_object'},stream=False)
-            result=json.loads(chat_content(planner._request(payload,(key,base,MODEL),stopped)))
+            result=json.loads(chat_content(_audit_request(planner,payload,(key,base,model),stopped,effort)))
             if not isinstance(result,dict):
                 raise ValueError('invalid focal review')
             return result
@@ -348,10 +355,10 @@ def inspect_suspect_text(settings, path, targets, stopped):
     except PlanningStopped:
         raise
     except (UserError, OSError, ValueError, KeyError, TypeError):
-        return dict(verdict='unavailable',model=MODEL,checks=[])
+        return dict(verdict='unavailable',model=model,checks=[])
     statuses={check['verdict'] for check in checks}
     verdict='pass' if statuses=={'pass'} else 'repair' if statuses and statuses<={'pass','repair'} else 'review'
-    return dict(verdict=verdict,model=MODEL,checks=checks)
+    return dict(verdict=verdict,model=model,checks=checks)
 
 
 def brush_mark_target(allowed, first, second):
@@ -390,17 +397,17 @@ def brush_mark_target(allowed, first, second):
     return dict(target=target,context=left+target+right,check_button=check_button)
 
 
-def inspect_brush_mark(settings, path, original, target, stopped):
+def inspect_brush_mark(settings, path, original, target, stopped,*,model=MODEL,effort=None):
     planner=ApiScenePlanner(settings,timeout=65)
     try:
         key,base,_=planner.configuration()
         with Image.open(original) as source, Image.open(path) as candidate:
             pictures=[i.convert('RGB') for i in (source,candidate)]
         def ask(prompt,images):
-            payload=dict(model=MODEL,messages=[dict(role='user',content=[
+            payload=dict(model=model,messages=[dict(role='user',content=[
                 {'type':'text','text':prompt},*[_image_part(im,1450) for im in images]])],
                 response_format={'type':'json_object'},stream=False)
-            return json.loads(chat_content(planner._request(payload,(key,base,MODEL),stopped)))
+            return json.loads(chat_content(_audit_request(planner,payload,(key,base,model),stopped,effort)))
         where='正文片段「'+target['context']+'」，重点看「'+target['target']+'」右下和字间'
         located=ask('分别在图1和图2定位'+where+'。框住该字、下方的笔触和相邻字。'
                     '坐标各自按0到1000，左上为原点。返回JSON {"boxes":[[左,上,右,下],[左,上,右,下]]}。',pictures)
@@ -420,11 +427,11 @@ def inspect_brush_mark(settings, path, original, target, stopped):
         if not isinstance(detail,str):raise ValueError()
         matched=result.get('same_brush_mark') is True and (not target['check_button'] or result.get('no_separate_button') is True)
         return dict(verdict='pass' if matched and detail.strip() else 'review',
-                    model=MODEL,target=target['target'],detail=detail[:300],boxes=[list(box) for box in boxes])
+                    model=model,target=target['target'],detail=detail[:300],boxes=[list(box) for box in boxes])
     except PlanningStopped:
         raise
     except (UserError,OSError,ValueError,KeyError,TypeError):
-        return dict(verdict='unavailable',model=MODEL)
+        return dict(verdict='unavailable',model=model)
 
 
 def review_passed(first, second, focus, allowed, brush=None):
@@ -438,6 +445,24 @@ def review_passed(first, second, focus, allowed, brush=None):
         for r in (first, second)))
 
 
+def exact_readable_copy(report, allowed):
+    """Require an actual full reading; never trust a copied text_matches bit alone."""
+    if not report or report.get('verdict') not in {'pass','repair','review'}:
+        return False
+    if not (allowed.get('t1') or allowed.get('cta')):
+        return False
+    if not all(isinstance(report.get(field),str) for field,_ in _copy_fields(allowed)):
+        return False
+    return text_matches(report,allowed) and isinstance(report.get('issues'),list) and all(
+        issue.get('kind')=='glyph' for issue in report['issues'])
+
+
+def readable_outline_only(first, second, allowed):
+    """Two exact readings with only letter-shape/outline findings are enough."""
+    return all(exact_readable_copy(r,allowed) for r in (first,second)) and any(
+        r['issues'] for r in (first,second))
+
+
 def confirmed_issues(first, second, allowed, focus=None):
     """Require independent agreement before any paid edit."""
     if not first or not second:
@@ -448,6 +473,20 @@ def confirmed_issues(first, second, allowed, focus=None):
         return [dict(kind='wrong_text', target='', where='正文或按钮', detail='局部复核确认与文案不同')]
     if clean(first) or clean(second):
         return []
+    # Independent readers can transcribe the same extra punctuation but label
+    # it differently (e.g. wrong_text vs glyph). Match literal evidence against
+    # frozen copy; never treat it as a pass or waive any structural findings.
+    reports=(first,second)
+    body=normalized(allowed.get('t1',''))
+    transcriptions=[normalized(r.get('body','')) for r in reports]
+    if (body and transcriptions[0]==transcriptions[1] and
+            all(normalized(r.get('cta',''))==normalized(allowed.get('cta','')) for r in reports) and
+            not any(i['kind'] in {'crop','overlap','composition','missing'} for r in reports for i in r['issues'])):
+        for end in '.!?':
+            if (transcriptions[0]==body+end and not body.endswith(('.', '!', '?')) and
+                    any(i['kind']=='wrong_text' and normalized(i['target'])==end
+                        for r in reports for i in r['issues'])):
+                return [dict(kind='wrong_text',target='',where='正文末尾',detail='两次读图均确认正文多出同一个句末标点')]
     for field,key,label in (('body','t1','正文'),('cta','cta','按钮')):
         if allowed.get(key) and all(not normalized(r[field]) and any(i['kind']=='missing' for i in r['issues']) for r in (first,second)):
             return [dict(kind='missing',target='',where=label,detail='两次审核均发现整段文字缺失')]
@@ -470,13 +509,14 @@ def repair_job(destination, original, entry, issues, stop_marker, cache):
     targets = list(dict.fromkeys(i['target'] for i in issues
                                  if 0 < len(i['target']) <= 8 and i['target'] in copy))
     focus = '优先检查字块「'+'」「'.join(targets[:4])+'」。' if targets else ''
-    button = f'按钮保留原位置和样式，准确写「{allowed["cta"]}」。' if allowed.get('cta') else '画面不含独立按钮。'
+    button = f'按钮保留原位置和样式，准确写【{allowed["cta"]}】\n' if allowed.get('cta') else '画面不含独立按钮。'
     prompt = (
         '编辑参考图中的广告文字，保留人物身份、动作、道具、光色、背景和整体构图。'
         '沿用原字形、字号层级、配色、描边和段落位置。'
         '清理深色描边、字孔和笔画缝隙中的浅色碎边、斑块和重复重影。'
         '使字面填色和内缘连续平整，保留干净的外描边与有意的渐变。'
-        f'{focus}正文完整准确地写「{allowed.get("t1", "")}」。{button}'
+        f'{focus}\n正文完整准确地写【{allowed.get("t1", "")}】\n{button}'
+        '逐字照抄【】内的原文；【】只标记文案边界。'
         '避免添加商标、角标或新文字。' + limits
     )
     # Machine-supplied issue strings stay in the audit trail. The fixed prompt

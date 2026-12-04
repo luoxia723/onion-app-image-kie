@@ -77,9 +77,14 @@ def _registered_references(settings, references):
         if not isinstance(supplied, dict):
             raise UserError('参考图记录不正确')
         rid, purpose = supplied.get('id'), supplied.get('purpose')
+        uses=supplied.get('purposes')
+        if uses is not None and (not isinstance(uses,list) or not uses or len(uses)>3
+                or any(not isinstance(p,str) or p not in ('style','composition','ui') for p in uses)
+                or len(set(uses))!=len(uses) or purpose not in uses):
+            raise UserError('参考用途不正确')
         if not isinstance(rid, str) or not re.fullmatch('[a-f0-9]{64}', rid):
             raise UserError('请重新上传参考图片')
-        if purpose not in ('style', 'composition', 'ui') or purpose in purposes or rid in ids:
+        if purpose not in ('style', 'composition', 'ui') or not uses and purpose in purposes or rid in ids:
             raise UserError('画风、构图和真实UI参考各最多一张，不能重复')
         path = next((root / (rid + suffix) for suffix in ('.png', '.jpg', '.webp')
                      if (root / (rid + suffix)).is_file()), None)
@@ -103,7 +108,9 @@ def _registered_references(settings, references):
             raise UserError('参考图要点最多6条，每条1–16字')
         result.append(dict(id=rid, sha256=rid,path=str(path),thumbnail_url='/api/uploads/'+rid,name=Path(str(supplied.get('name', '参考图片'))).name[:120],
                            purpose=purpose, note=note, points=copy.deepcopy(points)))
-        purposes.add(purpose); ids.add(rid)
+        if uses:result[-1]['purposes']=list(uses)
+        else:purposes.add(purpose)
+        ids.add(rid)
     return result
 
 

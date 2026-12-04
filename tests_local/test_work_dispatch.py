@@ -157,6 +157,8 @@ def test_limit_provider_does_not_hold_pool_condition_while_waiting_for_engine_lo
     pool=FairImagePool(max_workers=1,limit_provider=limit)
     thread=None
     try:
+        assert not entered.wait(.15),'idle dispatcher must not poll the limit provider'
+        pool.submit(lambda:'wake dispatcher')
         assert entered.wait(3)
         thread=threading.Thread(target=lambda:(futures.append(pool.submit(lambda:'done')),submitted.set()))
         thread.start()

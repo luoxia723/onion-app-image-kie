@@ -20,7 +20,7 @@ from .scheduler import SchedulerMixin
 from .workbench import WorkbenchMixin
 from .delivery import DeliveryMixin
 from .maintenance import MaintenanceMixin
-from .safety import require_space,valid_task
+from .safety import require_space,storage_error,valid_task
 from .instance import InstanceLock
 from .kie_recovery import BLOCKED_RECEIPT_MESSAGE, receipt_recovery_action
 from .scene_planner import ApiScenePlanner, PlanningRequestError, PlanningStopped
@@ -51,7 +51,7 @@ def atomic(path, value):
     tmp.replace(path)
 
 class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, MaintenanceMixin):
-    def __init__(self, settings=None, start=True, planner=None):
+    def __init__(self, settings=None, start=True, planner=None, *, image_worker_limit=20):
         self.settings=settings or Settings()
         self.instance_lock=InstanceLock(self.settings.state_dir/'service.lock')
         self.lock=threading.RLock()
@@ -83,10 +83,11 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
         self.db.commit()
         self.running=set()
         self.closed=threading.Event()
-        self.throttle=20
+        self.image_worker_limit=image_worker_limit
+        self.throttle=image_worker_limit
         self.image_backoff_until=0
         from .work_dispatch import FairImagePool
-        self.pool=FairImagePool(max_workers=20,limit_provider=lambda:0 if not self.closed.is_set() and time.monotonic()<self.image_backoff_until else min(self.throttle,self.settings.concurrency),max_pending=512)
+        self.pool=FairImagePool(max_workers=image_worker_limit,limit_provider=lambda:0 if not self.closed.is_set() and time.monotonic()<self.image_backoff_until else min(self.throttle,self.settings.concurrency),max_pending=512)
         self.processing_slots=threading.BoundedSemaphore(4)
         self.next_submit=0
         self.audit_path=self.settings.state_dir/'submissions.jsonl'
@@ -182,7 +183,6 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
     def create(self,pr,idem,tid=None,draft_id=None):
         with self.lock:
             if self.maintenance_active:raise UserError('正在进行本机数据维护，请稍后提交')
-            require_space(self.settings.output,self.settings.concurrency*16*1024*1024)
             if draft_id:
                 if not isinstance(draft_id,str) or len(draft_id)!=32: raise UserError('草稿标识不正确')
                 closed=self.document('closed-draft:'+draft_id)
@@ -194,6 +194,8 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
             if row: return self.public(self.task(row[0]))
             for t in self.tasks.values():
                 if idem in t.get('submission_keys',[]): return self.public(t)
+            output_root=Path(self.task(tid)['output_dir']) if tid else self.settings.output
+            require_space(output_root,self.settings.concurrency*16*1024*1024)
             from .learning_setup import is_learning_request, generation_unavailable
             if is_learning_request(pr): generation_unavailable()
             if isinstance(pr,dict):
@@ -205,7 +207,7 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
             existing_references=[ref for rr in self.task(tid)['rounds'] for ref in rr['params'].get('references',[])] if tid else []
             existing_sources=[rr['params'].get('learning_source') for rr in self.task(tid)['rounds']] if tid else []
             learning_source.registered(pr,self.settings,existing_sources)
-            direction=validate(pr,self.settings.output,existing_references=existing_references)
+            direction=validate(pr,output_root,existing_references=existing_references)
             pr=normalize_form(pr)
             if self.settings.real and not self.settings.key: raise UserError('请先在设置中填写 KIE Key')
             if tid:
@@ -240,6 +242,10 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
             try: r=make_round(pr,t['id'],cache,self.settings.concurrency,not self.settings.real,defer_planning=True,brand_logo_templates=logo_template_snapshot(self))
             except UserError:
                 shutil.rmtree(cache,ignore_errors=True)
+                raise
+            except OSError as exc:
+                shutil.rmtree(cache,ignore_errors=True)
+                if problem:=storage_error(exc):raise problem from exc
                 raise
             except Exception:
                 shutil.rmtree(cache,ignore_errors=True)
@@ -945,6 +951,7 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
             self.last_rate_limit=now;self.next_throttle_recovery=now+30
             self.next_submit=max(self.next_submit,now+5)
             self.image_backoff_until=max(self.image_backoff_until,stamp+5)
+            self.pool.wake()
 
     def _materialize_image(self,s,result,out,placement=None):
         p=placement or BY_ID[s['pid']]

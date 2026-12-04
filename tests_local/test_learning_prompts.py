@@ -113,7 +113,7 @@ def test_style_language_is_expanded_and_font_reference_only_on_textual_masters()
             instruction=next(line for line in m['prompt'].splitlines() if line.startswith(f"参考图{fonts[0]['slot']}："))
             for feature in ('字形比例','笔画粗细','描边层次','字色搭配','主次字号关系'):
                 assert feature in instruction
-            assert '保留后半句和末尾标点' in m['prompt']
+            assert '逐字照抄【】内的原文' in m['prompt']
             assert instruction in m['single_regeneration_prompt']
         else:
             assert '字色搭配' not in m['prompt']
@@ -306,3 +306,32 @@ def test_explicit_single_redraw_for_baseline_reuse_group_forces_one_new_image_ed
     assert '圆润体块' not in master['prompt']
     assert not master['updates_shared_master'] and not master['updates_siblings']
     assert not master['can_execute']
+
+@pytest.mark.parametrize("punctuation", ["", "。"])
+def test_compiled_provider_request_keeps_confirmed_punctuation_only_inside_copy(punctuation):
+    from scripts.render import build_create_request
+    body='学的开心，学的放心'+punctuation
+    out=compiled(t1=body,cta='点击下载')
+    master=next(m for m in out['masters'] if m['content_mode']=='copy_cta')
+    prompt=master['prompt']
+    request=build_create_request("https://example.test", "fixture-only", prompt, master['aspect_ratio'], "1K",
+                                 ["https://example.test/baseline.png"], model=GPT_IMAGE_26_FLARE)
+    prompt=json.loads(request.data)['input']['prompt']
+    assert f'正文逐字写：【{body}】\n' in prompt
+    assert '独立按钮逐字写：【点击下载】\n' in prompt
+    assert '逐字照抄【】内的原文' in prompt
+    assert '标点' not in prompt and '句号' not in prompt
+    assert master['allowed_text']['t1']==body
+
+def test_custom_workbench_prompt_replaces_visual_instructions_but_keeps_exact_copy():
+    entry=next(m for m in compiled(t1='学的开心，学的放心',cta='点击下载')['masters'] if m['content_mode']=='copy_cta')
+    original=entry['prompt']
+    editable=prompts.workbench_creative_prompt(entry)
+    assert '正文逐字写：' not in editable and '学的开心，学的放心' not in editable
+    actual=prompts.workbench_redraw_prompt(entry,creative_prompt='镜头拉远，人物移到左侧。')
+    assert actual.startswith('镜头拉远，人物移到左侧。\n')
+    assert '逐字照抄【】内的原文' in actual
+    assert '标点' not in actual and '句号' not in actual
+    assert '正文逐字写：【学的开心，学的放心】\n' in actual
+    assert '独立按钮逐字写：【点击下载】\n' in actual
+    assert entry['prompt']==original

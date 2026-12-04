@@ -89,7 +89,7 @@ def freeze_visual(params, *, seed=None,trusted_visual=None):
     if not isinstance(references,list) or len(references)>3 or any(not isinstance(r,dict) for r in references):
         raise UserError('参考图最多3张，请选择有效参考图')
     visual_input={k:params.get(k,default) for k,default in [('ip','random'),('style','random'),('font','random')]}
-    visual_input['references']=[{k:r.get(k) for k in ('id','purpose','note','points')} for r in references]
+    visual_input['references']=[{k:r.get(k) for k in ('id','purpose','purposes','note','points')} for r in references]
     fingerprint=hashlib.sha256(json.dumps(visual_input,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
     chosen_seed=str(seed or params.get('learning_seed') or fingerprint)
     rng=random.Random(chosen_seed)
