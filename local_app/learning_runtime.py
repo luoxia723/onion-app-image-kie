@@ -629,6 +629,7 @@ class LearningRuntime:
                     result.set_exception(PlanningStopped());return
                 request_job={**job,'recover_existing':True} if not job['simulation'] and progress.get('query_required') else job.copy()
                 if task_id:request_job['query_task_id']=task_id
+                if attempt:request_job['recover_existing']=True
                 def work():
                     if start:
                         with self.engine.lock:
@@ -653,15 +654,19 @@ class LearningRuntime:
                 error=exc
             with self.engine.lock:
                 if result.done():return
-                if (not self._closed and not job['simulation'] and attempt<len(render.QUERY_RETRY_DELAYS)
+                if (not self._closed and not job['simulation']
                         and isinstance(error,LearningExecutionError) and error.reason_code=='unknown' and error.query_required):
+                    import kie_mailbox
                     task_id=error.state.get('task_id')
-                    try:known=bool(task_id and render.load_task_state(receipt).get('task_id')==task_id)
-                    except render.KieError:known=False
-                    if known:
+                    try:saved=render.load_task_state(receipt)
+                    except render.KieError:saved={}
+                    delay=kie_mailbox.wait_delay(saved,attempt,getattr(self.engine.settings,'receipt_service',''))
+                    if task_id and saved.get('task_id')==task_id and attempt<len(render.QUERY_RETRY_DELAYS):
+                        delay=render.QUERY_RETRY_DELAYS[attempt]
+                    if delay is not None:
                         progress['provider_query_retry']=attempt+1
                         self._save(run)
-                        timer=threading.Timer(render.QUERY_RETRY_DELAYS[attempt],lambda: dispatch(attempt+1,task_id,timer))
+                        timer=threading.Timer(delay,lambda: dispatch(attempt+1,task_id,timer))
                         timer.daemon=True
                         self._query_retries[timer]=result
                         timer.start()

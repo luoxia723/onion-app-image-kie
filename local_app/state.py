@@ -27,6 +27,9 @@ class StateMixin:
             if row:
                 try:
                     value=json.loads(row[0])
+                    # Older KIE claims stored the receipt path as a JSON string.
+                    if name.startswith('kie-reconciled:') and isinstance(value,str):
+                        value={'owner':value}
                     if not isinstance(value,dict):raise ValueError()
                     if name.startswith('draft:') and (not isinstance(value.get('draft'),dict) or not isinstance(value.get('updated_at'),(int,float))):raise ValueError()
                     if name.startswith('draft:') and not isinstance(value.get('form_drafts',{}),dict):raise ValueError()

@@ -54,6 +54,7 @@ def prevent_external_test_network(monkeypatch):
     for key in ('KIE_API_KEY','KIE_BASE_URL','KIE_UPLOAD_BASE_URL','ONION_PLANNING_API_KEY',
                 'ONION_PLANNING_BASE_URL','ONION_PLANNING_MODEL','ONION_IMAGE_MODEL','ONION_IMAGE_WORKSPACE','ONION_REAL_MODE'):
         monkeypatch.delenv(key,raising=False)
+    monkeypatch.setenv('ONION_KIE_RECEIPT_SERVICE','')
     bypass=os.environ.get('NO_PROXY',os.environ.get('no_proxy',''))
     bypass=','.join(filter(None,[bypass,'127.0.0.1','localhost','::1']))
     monkeypatch.setenv('NO_PROXY',bypass);monkeypatch.setenv('no_proxy',bypass)

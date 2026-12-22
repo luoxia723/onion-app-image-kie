@@ -59,13 +59,18 @@ def _generate(job,key,failed_references,progress):
         from .natural_canvas import aspect_ratio
         ratio=aspect_ratio(slot['natural_canvas_plan'])
     fingerprint=render.request_fingerprint(model,slot['prompt'],paths,ratio,render.RESOLUTION)
-    state_path=render.task_state_path(output);state=render.load_output_state(output)
+    state_path=render.task_state_path(output)
+    service=job.get('receipt_service','')
+    if job.get('query_only') and service:
+        from .kie_recovery import receive_callback
+        receive_callback(state_path,fingerprint,job['base'],key,service)
+    state=render.load_output_state(output)
     if state.get('status')=='rate_limited':state={}
     if state and state.get('fingerprint')!=fingerprint:raise ValueError('fingerprint')
     if job.get('query_only') and not state.get('task_id'):raise ValueError('unknown')
     timeout=240;submitted=state.get('submitted_at')
     if job.get('query_only') and type(submitted) in (int,float):timeout+=max(0,int(time.time()-submitted))
-    args=SimpleNamespace(image_model=model,retries=3,poll_timeout=timeout)
+    args=SimpleNamespace(image_model=model,retries=3,poll_timeout=timeout,receipt_service=service)
     cache_path=Path(job['upload_cache']);guard=cache_path.with_suffix('.guard')
     def read_cache():
         try:return json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else {}
@@ -88,11 +93,14 @@ def _generate(job,key,failed_references,progress):
     def request(req,*a,**kw):
         creating='/jobs/createTask' in req.full_url
         def before_create():
-            if Path(job['stop_marker']).exists():raise RuntimeError('onion_stopped')
+            if Path(job['stop_marker']).exists():
+                # The submit journal is durable but the request has not been sent.
+                pending=render.load_task_state(state_path)
+                if pending.get('status')=='submitting' and not pending.get('task_id'):
+                    render.atomic_write_json(state_path,{**pending,'status':'cancelled_before_submit'})
+                raise RuntimeError('onion_stopped')
             progress('submitting')
-        result=render.request_json(req,*a,**kw,**({'before_send':before_create} if creating else {}))
-        if creating:progress('generating')
-        return result
+        return render.request_json(req,*a,**kw,**({'before_send':before_create} if creating else {}))
     @contextmanager
     def submission_guard():
         source=slot.get('ximalaya_source')
@@ -101,6 +109,10 @@ def _generate(job,key,failed_references,progress):
         with file_lock(output.parent/(source+'-create.guard')) if source else nullcontext():
             if Path(job['stop_marker']).exists():raise RuntimeError('onion_stopped')
             yield
+        # obtain_result has committed the provider ID before exiting this guard.
+        # A progress-file failure must not discard a successful create response.
+        try:progress('generating')
+        except OSError:pass
     if not (state.get('status')=='downloaded' and output.exists() and render.sha256_file(output)==state.get('sha256')):
         progress('generating' if state.get('task_id') else 'uploading')
         url,state=render.obtain_result(args,job['base'],job['upload'],key,slot['prompt'],paths,fingerprint,state_path,state,ratio,render.RESOLUTION,

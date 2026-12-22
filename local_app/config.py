@@ -51,6 +51,8 @@ class Settings:
         self.key = get('KIE_API_KEY')
         self.base = get('KIE_BASE_URL', DEFAULT_BASE)
         self.upload = get('KIE_UPLOAD_BASE_URL', DEFAULT_UPLOAD)
+        import kie_mailbox
+        self.receipt_service=kie_mailbox.service_for(self.base,get('ONION_KIE_RECEIPT_SERVICE',kie_mailbox.DEFAULT_SERVICE))
         self.planning_key = get('ONION_PLANNING_API_KEY')
         self.planning_base = get('ONION_PLANNING_BASE_URL', DEFAULT_PLANNING_BASE)
         self.planning_model = get('ONION_PLANNING_MODEL', DEFAULT_PLANNING_MODEL)

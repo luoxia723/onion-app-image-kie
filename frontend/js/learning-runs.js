@@ -91,27 +91,7 @@ async function makeLearningRunFromBaseline(){
 }
 function viewLearningKieRecovery(run,kind,row,busy,location='card'){
  if(kieRecoveryAction(row)==='blocked')return viewMissingKieReceipt();
- const call=`reconcileLearningKie('${kind}',${learningRunJs(row.id)},${row.version}`;
- return viewKieReceiptRecovery([run.id,kind,row.id,row.version].join('-'),location,
-  call+',this.elements.task_id.value)',call+')',busy);
-}
-async function reconcileLearningKie(kind,id,version,taskId=null){
- const run=LEARNING_RUNS.current;
- if(!run||LEARNING_RUNS.actionBusy||learningRunBusy(run))return;
- if(taskId===null&&!confirmKieNotAccepted())return;
- if(taskId!==null&&!taskId.trim())return toast('请填写 KIE 任务号');
- const epoch=viewEpoch;LEARNING_RUNS.actionBusy=true;LEARNING_RUNS.error='';render();
- try{
-  const next=await request(learningRunPath(run.id,'/kie-receipt'),'POST',{
-   action:taskId===null?'confirm_unaccepted':'attach',kind,image_id:id,expected_version:version,idempotency_key:crypto.randomUUID(),
-   ...(taskId===null?{confirmed_unaccepted:true}:{task_id:taskId.trim()})
-  });
-  if(epoch!==viewEpoch||LEARNING_RUNS.current?.id!==run.id)return;
-  installLearningRun(next);
-  if(S.learningImagePreview?.id===id)S.learningImagePreview=null;
-  toast(taskId===null?'已提交重出':'已接回 KIE 任务，后台继续取图');
- }catch(error){if(epoch===viewEpoch)report(error)}
- finally{LEARNING_RUNS.actionBusy=false;if(epoch===viewEpoch)render()}
+ return '<section class="kie-receipt-recovery" role="status">没有可验证的回执，已保留原请求，不会重复提交。</section>';
 }
 async function learningRunAction(action,outputId=null){
  if(!['baseline','confirm','expand','regenerate'].includes(action))return;

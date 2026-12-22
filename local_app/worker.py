@@ -58,7 +58,12 @@ def main():
     output = Path(job['slot']['output'])
     output.parent.mkdir(parents=True,exist_ok=True)
     result_file=Path(sys.argv[1]).with_suffix('.result.json')
-    def progress(stage):render.atomic_write_json(output.with_suffix('.progress.json'),{'stage':stage,'at':time.time()})
+    def progress(stage):
+        try:render.atomic_write_json(output.with_suffix('.progress.json'),{'stage':stage,'at':time.time()})
+        except OSError:
+            # Never send a POST if its progress marker could still say 'uploading'.
+            # After acceptance the separate receipt is authoritative.
+            if stage=='submitting':raise
     failed_references=[]
     if job['simulation']:progress('generating')
     try:
@@ -75,7 +80,10 @@ def main():
         render.atomic_write_json(result_file,result)
     except Exception as exc:
         state_path=render.task_state_path(output)
-        state=json.loads(state_path.read_text()) if state_path.exists() else {}
+        try:state=render.load_task_state(state_path)
+        except render.KieError:
+            render.atomic_write_json(result_file,{'ok':False,'reason':'receipt_corrupt'})
+            return 1
         unknown=(bool(state.get('task_id')) and state.get('status')!='fail' and not isinstance(exc,render.GenerationTimeout)) or state.get('status') in ('submitting','submit_uncertain') or (isinstance(exc,render.KieError) and getattr(exc,'uncertain_submit',False))
         code=render.definite_rejection_code(exc)
         rate_limited=code==429 and not state.get('task_id') and not getattr(exc,'uncertain_submit',False)

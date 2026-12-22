@@ -16,13 +16,14 @@ import uuid
 import zipfile
 from .config import ROOT, Settings, UserError, DEFAULT_IMAGE_MODEL, IMAGE_MODELS
 from .state import StateMixin, content_fingerprint
-from .scheduler import SchedulerMixin
+from .scheduler import SchedulerMixin, stop_new_work
 from .workbench import WorkbenchMixin
 from .delivery import DeliveryMixin
 from .maintenance import MaintenanceMixin
 from .safety import require_space,storage_error,valid_task
 from .instance import InstanceLock
-from .kie_recovery import BLOCKED_RECEIPT_MESSAGE, receipt_recovery_action
+from .kie_recovery import (BLOCKED_RECEIPT_MESSAGE, receipt_details, receipt_recovery_action,
+                           remember_receipt, restore_receipt_copy)
 from .scene_planner import ApiScenePlanner, PlanningRequestError, PlanningStopped
 from .planning import BY_ID, ASSETS, make_round, validate, normalize_form, copy_signature, requested_pairs, compile_plans, suite_metadata
 from . import learning_workflow, learning_source, ximalaya
@@ -82,6 +83,7 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
                 self.db.execute('DELETE FROM tasks WHERE id=?',(tid,))
         self.db.commit()
         self.running=set()
+        self.awaiting_receipts=set()
         self.closed=threading.Event()
         self.image_worker_limit=image_worker_limit
         self.throttle=image_worker_limit
@@ -155,6 +157,8 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
                         r['adopted_versions'][key]={s['id']:versions[s['id']] for s in r['slots'] if s['pid']==pid and s['id'] in versions}
             for s in r['slots']:
                 s.pop('local_processing',None)
+                if not r['simulation'] and (s['state'] in ('generating','failed','stopped') or s.get('resume')):
+                    restore_receipt_copy(s)
                 if s['state']=='generating':
                     if s.get('ximalaya_review',{}).get('status') in XIMALAYA_PENDING or s.get('local_result_sha256'):
                         s.update(state='queued');s.pop('resume',None);continue
@@ -172,8 +176,24 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
                         s['resume']=action=='resume'
                     else:
                         s.update(state='failed',reason_code='unknown',msg=BLOCKED_RECEIPT_MESSAGE)
+                        if action in ('reconcile','blocked'):self.note_uncertain_submission(r)
+                if s['state']=='failed' and not r.get('generation_disabled') and not r['simulation']:
+                    recovery=self.image_kie_recovery(s)
+                    if recovery=='reconcile':self.await_callback(s)
+                    elif recovery=='resume' and s.get('reason_code') in ('unknown','timeout','download_failed') and not s.get('query_attempts'):
+                        s.update(state='queued',stage='query_retry',resume=True,reason_code=None)
         if self.delivery_state(t,t['rounds'][t['ri']])['incomplete_sets']: t['downloaded']=False
         self.persist(t)
+
+    def await_callback(self,s):
+        import kie_mailbox
+        try:state=render.load_task_state(render.task_state_path(Path(s['output'])))
+        except render.KieError:return
+        n=s.get('receipt_checks',0)
+        delay=kie_mailbox.wait_delay(state,n,self.settings.receipt_service)
+        if delay is not None:
+            s.update(state='queued',stage='receipt_lookup',resume=True,reason_code=None,
+                     receipt_checks=n+1,retry_after=time.time()+delay,msg='后台正在查询原图，无需操作。')
 
     def task(self,tid,deleted=False):
         t=self.tasks.get(tid)
@@ -254,10 +274,7 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
             if tid:
                 for previous in t['rounds']:
                     if previous.get('planning_status') in ('queued','running') or any(s['state']=='queued' for s in previous['slots']):
-                        previous['stopped']=True;Path(previous['stop_marker']).touch()
-                        if previous.get('planning_status') in ('queued','running'): previous['planning_status']='stopped'
-                        for image in previous['slots']:
-                            if image['state']=='queued': image['state']='stopped'
+                        stop_new_work(previous)
             t['archived']=False
             t['rounds'].append(r)
             t['ri']=len(t['rounds'])-1
@@ -274,18 +291,26 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
     def is_running(self,t): return any(r.get('planning_status') in ('queued','running') or any(s['state'] in ACTIVE for s in r['slots']) for r in t['rounds'])
 
     def image_kie_recovery(self,s):
-        if s['state']!='failed' or s.get('local_result_sha256'):return None
+        if s['state'] not in ('failed','stopped'):return None
+        if s.get('local_result_sha256'):
+            return 'export' if s['state']=='stopped' or s.get('reason_code')=='local_export' else None
         if s.get('ximalaya_review',{}).get('status') in ('needs_review','unavailable','rejected','export_failed'):
             return None
         path=render.task_state_path(Path(s['output'])) if s.get('output') else None
-        action=receipt_recovery_action(path,expected=s.get('reason_code') in ('unknown','timeout','receipt_corrupt'))
+        expected=bool(s.get('provider_task_ids') or s.get('resume') or s.get('reason_code') in ('unknown','timeout','receipt_corrupt','download_failed'))
+        action=receipt_recovery_action(path,expected=expected)
+        if action=='reconcile' and s.get('provider_task_ids'):return 'blocked'
         return 'retry' if action=='reconcile' and self.definitely_unsent(s) else action
 
     def public_image_kie_recovery(self,s):
         action=self.image_kie_recovery(s)
         result={'kie_recovery_action':action,'query_required':action=='resume','submission_unverified':action=='reconcile'}
+        if (action in ('resume','reconcile') or s.get('stage')=='receipt_lookup') and s.get('output'):
+            result.update(receipt_details(render.task_state_path(Path(s['output']))))
+        if action=='export':result.update(reason_code='local_export',msg='原图已下载，可重试本机处理，不重新生图。')
         if action=='retry':result.update(reason_code='not_submitted',msg='生图请求未发出，可重试本张')
-        if action=='reconcile':result.update(reason_code='submit_uncertain',msg='请在 KIE 任务记录核对这张图的受理情况。')
+        if action=='reconcile':
+            result.update(reason_code='submit_uncertain',msg='暂时没有可查询的回执，已保留原请求，不会重复提交。')
         if action=='blocked':result.update(reason_code='receipt_missing',msg=BLOCKED_RECEIPT_MESSAGE)
         return result
 
@@ -318,6 +343,9 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
         with self.lock:
             if target()[0]!=output:raise UserError('图片版本已更新，请刷新后再操作',409)
             claim_receipt(self,output,path,pending,task_id)
+            _,slot=self.find_image(self.task(tid),data['image_id'])
+            slot['provider_task_ids']=[task_id]
+            remember_receipt(slot,{**pending,'status':'waiting','task_id':task_id})
             return self.mutate(tid,'resume',data)
 
     def definitely_unsent(self,s):
@@ -439,6 +467,7 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
                 s.update(self.public_image_kie_recovery(original))
                 s['set_id']=selection_key(ximalaya.selection_pid(r,s['pid']),s['set'])
                 s.pop('output',None)
+                s.pop('provider_task_ids',None);s.pop('kie_receipt_copy',None)
                 for removed in ('frame','frame_processing','frame_status'):s.pop(removed,None)
                 s.pop('job_path',None)
                 s.pop('versions',None)
@@ -540,13 +569,10 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
                 if action in ('pause','continue'):
                     if r.get('stopped'): raise UserError('本轮已停止，请明确选择需要重出的图片')
                     r['paused']=action=='pause'
+                    if action=='continue' and r.get('submission_paused'):
+                        r.update(submission_paused=False,uncertain_submissions=0)
                 elif action=='stop':
-                    r['paused']=False
-                    r['stopped']=True
-                    Path(r['stop_marker']).touch()
-                    if r.get('planning_status') in ('queued','running'): r['planning_status']='stopped'
-                    for s in r['slots']:
-                        if s['state']=='queued': s['state']='stopped'
+                    stop_new_work(r)
                 elif action=='rebrief-round':
                     existing=next((x for x in t['rounds'] if x.get('reformatted_from')==r['id']),None)
                     if existing:
@@ -586,7 +612,7 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
                     if any(action in ('reconcile','blocked') for _,action in recovery):
                         raise UserError('请先核对这套图片的 KIE 回执，再补齐',409)
                     for s,next_action in recovery:
-                        operation='retry-image-export' if s.get('reason_code')=='local_export' else 'resume' if next_action=='resume' else 'regenerate'
+                        operation='retry-image-export' if next_action=='export' or s.get('reason_code')=='local_export' else 'resume' if next_action=='resume' else 'regenerate'
                         self.mutate(tid,operation,{'round':data.get('round',t['ri']),'image_id':s['id']})
                 elif action in ('adopt','adopt-bulk'):
                     choices=[data] if action=='adopt' else data.get('sets')
@@ -630,7 +656,8 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
                             if child['state']=='blocked_first_failed':child.update(state='queued',reason_code=None,msg='')
                     elif action=='retry-image-export':
                         proof=s.get('ximalaya_review',{})
-                        if s['state']!='failed' or s.get('reason_code')!='local_export':raise UserError('这张图当前无需重试导出',409)
+                        if self.image_kie_recovery(s)!='export' and not (s['state']=='failed' and s.get('reason_code')=='local_export'):
+                            raise UserError('这张图当前无需重试导出',409)
                         if proof.get('status')=='export_failed':proof.update(status='export_pending',message='')
                         elif not s.get('local_result_sha256'):raise UserError('没有可恢复的原图',409)
                         s.pop('local_attempts',None);s.pop('retry_after',None)
@@ -654,7 +681,11 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
                         if s['state']=='blocked_first_failed': raise UserError('请先处理图 1；后续图不能替代图 1 发起重出')
                         group=learning_workflow.descendants(r,s)
                         if any(x['state'] in ACTIVE or x.get('local_processing') for x in group): raise UserError('图片仍在生成，请等待结束')
-                        if any(self.query_required(x) for x in group if x is not s or not reconciled): raise UserError('这套存在状态未确定的图片，请先恢复查询，不能重复提交')
+                        recovery={self.image_kie_recovery(x) for x in group if x is not s or not reconciled}
+                        if 'export' in recovery:
+                            raise UserError('已有原图，请先重试本机处理，无需重新生图',409)
+                        if recovery.intersection(('resume','reconcile','blocked')):
+                            raise UserError('这套存在状态未确定的图片，请先恢复查询或核对回执，不能重复提交')
                         if any(x['state']!='done' or not x.get('delivery_eligible',True) for x in learning_workflow.dependencies(r,s)):
                             raise UserError('请先处理图 1，再重出本张')
                         from .learning_delivery import require_confirmed_sample
@@ -694,12 +725,12 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
                             select_key=selection_key(ximalaya.selection_pid(r,x['pid']),x['set'])
                             r['sel'].pop(select_key,None)
                             r['adopted_versions'].pop(select_key,None)
-                            x['versions'].append(json.loads(json.dumps({k:x.get(k) for k in ('att','prompt','output','jpeg','sha256','raw_sha256','state','refs','reason_code','quality_review','prompt_origin','head_version','pinned','source_versions','brand_logo_layer','logo_base','delivery_logo_asset_id','logo_review','natural_canvas_plan','natural_processing')})))
+                            x['versions'].append(json.loads(json.dumps({k:x.get(k) for k in ('att','prompt','output','jpeg','sha256','raw_sha256','state','refs','reason_code','quality_review','prompt_origin','head_version','pinned','source_versions','provider_task_ids','brand_logo_layer','logo_base','delivery_logo_asset_id','logo_review','natural_canvas_plan','natural_processing')})))
                             if x is s: x.update(prompt=prompt,prompt_origin='local' if local else 'manual' if manual else 'system')
                             x['att']+=1
                             x.update(state='queued',reason_code=None,msg='',up={})
                             x.pop('resume',None);x.pop('pinned',None);x.pop('logo_review',None)
-                            for field in ('retry_after','query_attempts','limit_attempts','review_attempts','local_attempts','local_result_sha256'):
+                            for field in ('retry_after','query_attempts','limit_attempts','review_attempts','local_attempts','local_result_sha256','provider_task_ids','kie_receipt_copy','receipt_checks','stage','t0'):
                                 x.pop(field,None)
                             if ximalaya.is_grouped(r,x['pid']):
                                 for field in ('ximalaya_review','source_versions','head_version','jpeg','sha256','raw_sha256','delivery_eligible'):
@@ -719,7 +750,7 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
             self.persist(t)
             return self.public(t)
 
-    def sync_provider_ids(self,t,s):
+    def sync_provider_ids(self,t,s,r=None):
         if s.get('ximalaya_review',{}).get('status') in XIMALAYA_PENDING or s.get('local_result_sha256'):return
         now=time.monotonic()
         if now-self.progress_reads.get(s['id'],0)<.5:return
@@ -732,13 +763,17 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
             except (OSError,ValueError): pass
         receipt=render.task_state_path(Path(s['output']))
         if not receipt.exists(): return
-        try: state=json.loads(receipt.read_text())
-        except (OSError,ValueError): return
+        try:state=render.load_task_state(receipt)
+        except render.KieError:return
         ids=[x.get('task_id') for x in state.get('attempt_history',[])]+[state.get('task_id')]
         ids=[i for i in ids if i]
         new=[i for i in ids if i not in s.get('provider_task_ids',[])]
         if new:
+            if s.pop('receipt_checks',None) and r:
+                r.update(submission_paused=False,uncertain_submissions=0)
+            self.finish_admission(r or self.find_image(t,s['id'])[0],s,accepted=True)
             s['provider_task_ids']=ids
+            remember_receipt(s,state)
             with self.audit_path.open('a',encoding='utf-8') as f:
                 f.write(json.dumps({'at':time.time(),'task':t['id'],'image':s['id'],'task_ids':new})+'\n')
             self.persist(t)
@@ -790,8 +825,9 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
                     with self.lock:s.update(updates)
                     return
             job=out.with_suffix('.job.json')
-            atomic(job,dict(slot=s,placement=self.placement(t,r,s),params=r['params'],simulation=r['simulation'],base=self.settings.base,upload=self.settings.upload,image_model=r.get('image_model',DEFAULT_IMAGE_MODEL),query_only=s.pop('resume',False),stop_marker=r['stop_marker'],upload_cache=str(self.settings.state_dir/'reference-upload-cache.json')))
+            atomic(job,dict(slot=s,placement=self.placement(t,r,s),params=r['params'],simulation=r['simulation'],base=self.settings.base,upload=self.settings.upload,receipt_service=self.settings.receipt_service,image_model=r.get('image_model',DEFAULT_IMAGE_MODEL),query_only=s.pop('resume',False),stop_marker=r['stop_marker'],upload_cache=str(self.settings.state_dir/'reference-upload-cache.json')))
             env={**os.environ,'KIE_API_KEY':self.settings.key}
+            env.setdefault('ONION_KIE_PACING_DIR',str(self.settings.state_dir))
             proc=subprocess.Popen([sys.executable,str(ROOT/'local_app/worker.py'),str(job)],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
             # Drain bounded worker output off-thread; raw provider text is never exposed.
             stdout,stderr=proc.communicate()
@@ -803,9 +839,14 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
                 except render.KieError:pass
             ids=[x.get('task_id') for x in state.get('attempt_history',[])]+[state.get('task_id')]
             with self.lock:
-                s['provider_task_ids']=[i for i in ids if i]
+                remember_receipt(s,state)
+                if result['ok'] or state.get('task_id'):
+                    self.finish_admission(r,s,accepted=True)
+                    if s.pop('receipt_checks',None):
+                        r.update(submission_paused=False,uncertain_submissions=0)
                 s['restarted']=bool(state.get('timeout_restarts'))
-                if ids and any(ids):
+                if any(ids):
+                    s['provider_task_ids']=[i for i in ids if i]
                     with self.audit_path.open('a',encoding='utf-8') as f: f.write(json.dumps({'at':time.time(),'task':t['id'],'image':s['id'],'task_ids':s['provider_task_ids']})+'\n')
             if not result['ok'] and result.get('reason')=='rate_limited':
                 with self.lock:
@@ -839,11 +880,15 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
         finally:
             with self.lock:
                 self.running.discard(key)
+                self.finish_admission(r,s)
+                if s['state']=='failed' and s.get('reason_code')=='unknown' and not s.get('provider_task_ids'):
+                    self.await_callback(s)
                 self.persist(t)
 
     def defer_image(self,r,s,counter,delays,stage,message):
         count=s.get(counter,0)
-        if count>=len(delays) or r['stopped'] or self.closed.is_set():return False
+        if count>=len(delays) or self.closed.is_set():return False
+        if r['stopped'] and stage not in ('query_retry','processing_retry'):return False
         s.update(state='queued',stage=stage,retry_after=time.time()+delays[count],msg=message)
         s[counter]=count+1
         return True

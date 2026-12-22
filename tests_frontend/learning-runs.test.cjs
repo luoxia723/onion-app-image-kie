@@ -22,15 +22,10 @@ test('学习机回执核对与后台续查显示统一状态，接回请求绑�
  context.run=run;
  execute('installLearningRun(run);S.view="learning-run"');
  const markup=execute('viewProductionBaseline(run,false)');
- assert.match(markup,/等待回执核对/);
- assert.match(markup,/KIE 任务号/);
- assert.match(markup,/接回任务/);
- assert.match(markup,/确认未受理后重出/);
+ assert.match(markup,/未收到生图回执/);
+ assert.doesNotMatch(markup,/name="task_id"|核对单|管理员|kie.ai\/logs/);
+ assert.equal(calls.length,0);
  assert.equal(execute('productionVisualLabel({status:"processing",provider_query_retry:2})'),'后台继续查询原任务');
- await execute('reconcileLearningKie("baseline","baseline",1," previous-task ")');
- assert.equal(calls[0].path,'/learning-machine/runs/run-one/kie-receipt');
- assert.deepEqual({...calls[0].body,idempotency_key:undefined},{action:'attach',kind:'baseline',image_id:'baseline',
-  expected_version:1,task_id:'previous-task',idempotency_key:undefined});
 });
 function approval(run){return {confirmed:true,baseline_version:run.baseline.version,sha256:run.baseline.sha256,mode:run.mode}}
 function setup(service=async()=>runFixture()){

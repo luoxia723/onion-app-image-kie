@@ -321,6 +321,9 @@ class LearningExecutor:
         fingerprint=render.request_fingerprint(model,prompt,paths,ratio,'1K')
         state_path=render.task_state_path(output)
         try:
+            from .kie_recovery import receive_callback
+            service=getattr(self.settings,'receipt_service','')
+            if service:receive_callback(state_path,fingerprint,api_base,api_key,service)
             previous=render.load_task_state(state_path)
             if (previous.get('status')=='rejected' and previous.get('definite_rejection') is True
                     and not previous.get('task_id') and _rejection_code(previous) is not None):
@@ -350,7 +353,7 @@ class LearningExecutor:
         timeout=job.get('poll_timeout',240)
         if type(timeout) not in (int,float) or not 0<timeout<=3600:raise UserError('图片查询超时配置不正确')
         submitted=state.get('submitted_at');poll_timeout=timeout+(max(0,time.time()-submitted) if type(submitted) in (int,float) else 0)
-        args=SimpleNamespace(image_model=model,retries=1,poll_timeout=poll_timeout,canvas_edit=canvas_edit)
+        args=SimpleNamespace(image_model=model,retries=1,poll_timeout=poll_timeout,canvas_edit=canvas_edit,receipt_service=service)
         deadline=time.monotonic()+timeout
         cache_path=Path(job.get('upload_cache') or output.parent/'reference-upload-cache.json')
         cache_scope=hashlib.sha256((upload_base+'\0'+api_key).encode()).hexdigest()

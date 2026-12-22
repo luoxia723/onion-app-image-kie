@@ -111,19 +111,72 @@ function viewWorkspaceMaintenance(){return `<div class="workspace-maintenance">$
 function viewWorkspacePage(){if(S.view==='tasks')return viewWorkspaceTasks();if(S.view==='deliveries')return viewWorkspaceDeliveries();if(S.view==='settings')return viewWorkspaceSettings();if(S.view==='maintenance')return viewWorkspaceMaintenance();return null}
 function viewPageContent(){const page=typeof viewWorkspacePage==='function'?viewWorkspacePage():null;if(page!==null)return page;if(S.view==='learning-run')return viewLearningRun();if(S.view==='learning-logo')return viewLearningLogoConfig();if(S.openingTask)return viewPick();if(S.view==='form')return viewForm();if(S.view==='pick')return viewOrdinaryWorkspace();return viewDl()}
 function showSelectionFooter(){return S.view==='pick'&&!S.openingTask&&(!S.ordinaryStage||S.ordinaryStage==='results')}
-function setOrdinaryStage(stage){if(!['results','progress','packages'].includes(stage))return;S.ordinaryStage=stage;render()}
+function setOrdinaryStage(stage){if(!['results','progress','recovery','packages'].includes(stage))return;S.ordinaryStage=stage;render()}
 function viewOrdinaryStageTabs(round){
  const stage=S.ordinaryStage||'results';
  const options=round&&onlyXimalaya(round.params)?[['results','成品与进度'],['packages','交付记录']]:[['results','成品挑选'],['progress','制作进度'],['packages','交付记录']];
+ const count=round?recoveryRows(round).length:0;
+ if(count||round?.submission_paused||stage==='recovery')options.splice(-1,0,['recovery',count?'异常处理 '+count:'异常处理']);
  return `<div class="task-stage-tabs workspace-tabs review-stage-tabs" role="tablist" aria-label="制作阶段">${options.map(([key,label])=>`<button role="tab" aria-selected="${stage===key}" onclick="setOrdinaryStage('${key}')">${label}</button>`).join('')}</div>`;
 }
 function viewOrdinaryWorkspace(){
  const stage=S.ordinaryStage||'results';
  if(stage==='packages')return viewDl();
+ if(stage==='recovery'&&R())return viewRecoveryCenter(R());
  if(stage==='progress'&&R()&&!onlyXimalaya(R().params))return viewOrdinaryProgress();
  return viewPick();
 }
-function viewOrdinaryProgress(){const r=R();if(!r)return '';const status=workStatus(r);return `<section class="card production-progress"><div class="section-heading"><div><h2>${esc(status.title)}</h2><p class="field-help">${esc(status.note||'已提交图片继续收取结果，未开始的任务按队列执行。')}</p></div><button onclick="setOrdinaryStage('results')">查看已有成品</button></div>${r.planning_error?`<p class="inline-error">${esc(r.planning_error)} <button onclick="retryPlanning()">重试规划</button></p>`:''}<div class="workspace-table-scroll"><table class="workspace-table"><thead><tr><th>版位 / 套图</th><th>图片</th><th>状态</th><th>操作</th></tr></thead><tbody>${r.slots.map(s=>`<tr><td>${esc(pname(plOf(s.pid)))} · 第${s.set}套</td><td>图${s.idx}</td><td>${esc(waitLabel(r,s))}</td><td>${r.generation_disabled?`<button class="link-button" onclick="editRedo()">按新规则重新制作</button>`:needsKieReceiptReview(s)?viewOrdinaryKieRecovery(r,s,'progress'):kieRecoveryAction(s)==='resume'?`<button class="link-button" onclick="resumeImage('${s.id}')">恢复查询</button>`:ximalayaIds(r.params).includes(s.pid)&&s.state!=='done'?viewXimalayaRecovery(r,s,'progress')||'—':isFail(r,s)?`<button class="link-button" onclick="repairSet('${s.pid}',${s.set})">补齐这套</button>`:s.state==='done'?`<button class="link-button" onclick="openPv('${s.id}')">查看图片</button>${viewOrdinaryRepeatAction(r,s)}`:'—'}</td></tr>`).join('')}</tbody></table></div></section>`}
+function recoveryRows(round){
+ return round.slots.filter(s=>s.state==='queued'&&s.stage==='receipt_lookup'||s.state==='failed'||s.state==='stopped'||needsKieReceiptReview(s)||kieRecoveryAction(s)==='resume');
+}
+function viewRecoveryRow(r,s,batch){
+ const action=kieRecoveryAction(s),key=s.id;
+ const timestamp=s.kie_submitted_at?new Date(s.kie_submitted_at*1000).toLocaleString('zh-CN',{hour12:false}):'未记录提交时间';
+ const disabled=S.ordinaryImageActionPending||r.generation_disabled;
+ let label=kieRecoveryStatus(s)||waitLabel(r,s),help=s.kie_issue||s.msg,controls='';
+ if(r.generation_disabled)controls='旧制作流程已停用';
+ else if(s.state==='queued'&&s.stage==='receipt_lookup'){
+  help='正在等待生图服务返回结果，不会重复提交。';
+  controls=`下次查询 ${esc(new Date(s.retry_after*1000).toLocaleTimeString('zh-CN',{hour12:false}))}<small>后台自动处理，无需操作</small>`;
+ }else if(action==='reconcile'){
+  help=s.kie_issue||'未收到生图结果，原请求可能已扣费。';
+  controls=viewOrdinaryKieRecovery(r,s,'center');
+ }else if(action==='blocked'){help='';controls=viewMissingKieReceipt()}
+ else if(action==='resume'){
+  help='已有任务号，沿用原任务取图。';
+  controls=`<button ${disabled?'disabled':''} onclick="resumeImage('${s.id}')">恢复查询</button>`;
+ }else if(action==='export'){
+  help='原图已下载，无需重新生图。';controls=viewLocalRecovery(s);
+ }else{
+  if(s.reason_code==='planning_failed')label='规划失败';
+  controls=`<button onclick="setOrdinaryStage('${onlyXimalaya(r.params)?'results':'progress'}')">查看制作进度</button><small>重新生成可能扣费</small>`;
+ }
+ return `<tr><td><b>${esc(pname(plOf(s.pid)))} · 第 ${s.set} 套 · 图 ${s.idx}</b>
+  <small>${esc(setIdentity(r,s.pid,s.set))}</small>
+  <button class="link-button" onclick="openPv('${s.id}',${s.att})">核对提示词 · v${s.att}</button></td>
+  <td>${esc(timestamp)}<small>${esc(r.image_model?imageModelName(r.image_model):'未记录模型')}</small></td>
+  <td><b>${esc(label)}</b><small>${esc(help||'')}</small></td>
+  <td>${controls}${batch?.errors[key]?`<p class="inline-error" role="alert">${esc(batch.errors[key])}</p>`:''}</td></tr>`;
+}
+function viewRecoveryCenter(r){
+ const rows=recoveryRows(r),known=rows.filter(s=>kieRecoveryAction(s)==='resume').length;
+ const pending=rows.filter(s=>kieRecoveryAction(s)==='reconcile').length;
+ const batch=S.kieBatch?.round===r.id?S.kieBatch:null;
+ const success=batch?.ok||0,local=rows.filter(s=>kieRecoveryAction(s)==='export').length;
+ const waiting=rows.filter(s=>s.stage==='receipt_lookup'&&s.state==='queued').length;
+ const progress=batch?`<p role="status">${batch.pending?'正在处理':'处理结束'}，已安排恢复 ${success} / ${batch.total} 张。${Object.keys(batch.errors).length?'请查看下方未成功的记录。':''}</p>`:'';
+ return `<section class="card production-progress receipt-center">
+  ${r.submission_paused?`<div class="receipt-hold" role="alert"><strong>本轮新生图已暂停</strong>连续 ${r.uncertain_submissions} 张未收到回执。已有任务继续取图。${waiting?'工作台正在自动查询，收到回执后继续新图。':'请检查连接，再继续新生图。'}</div>`:''}
+  <div class="section-heading"><div><h2>异常处理</h2><p class="field-help">自动查询中 ${waiting} 张 · 可恢复 ${known+local} 张 · 未收到回执 ${pending} 张</p></div>
+   ${known+local?`<button class="primary" ${r.generation_disabled||S.ordinaryImageActionPending?'disabled':''} onclick="recoverOrdinaryBatch()">批量恢复 ${known+local} 张</button>`:''}
+  </div>
+  <p class="field-help">工作台会自动查询并取回原图，请保持本机服务运行。${known+local?'批量恢复只续查已超时的任务或重新处理原图，不重新生图。':''}${r.paused?'当前队列已暂停。':''}</p>
+  ${progress}
+  ${rows.length?`<div class="workspace-table-scroll"><table class="workspace-table"><thead><tr><th>版位与图片</th><th>本机提交时间与模型</th><th>当前状态</th><th>处理方式</th></tr></thead>
+   <tbody>${rows.map(s=>viewRecoveryRow(r,s,batch)).join('')}</tbody></table></div>`:'<p class="receipt-empty">暂时没有待处理的图片。<button class="link-button" onclick="setOrdinaryStage(\'results\')">返回成品挑选</button></p>'}
+ </section>`;
+}
+function viewOrdinaryProgress(){const r=R();if(!r)return '';const status=workStatus(r);return `<section class="card production-progress"><div class="section-heading"><div><h2>${esc(status.title)}</h2><p class="field-help">${esc(status.note||'已提交图片继续收取结果，未开始的任务按队列执行。')}</p></div><button onclick="setOrdinaryStage('results')">查看已有成品</button></div>${r.planning_error?`<p class="inline-error">${esc(r.planning_error)} <button onclick="retryPlanning()">重试规划</button></p>`:''}<div class="workspace-table-scroll"><table class="workspace-table"><thead><tr><th>版位 / 套图</th><th>图片</th><th>状态</th><th>操作</th></tr></thead><tbody>${r.slots.map(s=>`<tr><td>${esc(pname(plOf(s.pid)))} · 第${s.set}套</td><td>图${s.idx}</td><td>${esc(waitLabel(r,s))}</td><td>${r.generation_disabled?`<button class="link-button" onclick="editRedo()">按新规则重新制作</button>`:kieRecoveryAction(s)==='export'?viewLocalRecovery(s):needsKieReceiptReview(s)?viewOrdinaryKieRecovery(r,s,'progress'):kieRecoveryAction(s)==='resume'?`<button class="link-button" onclick="resumeImage('${s.id}')">恢复查询</button>`:ximalayaIds(r.params).includes(s.pid)&&s.state!=='done'?viewXimalayaRecovery(r,s,'progress')||'—':isFail(r,s)?`<button class="link-button" onclick="repairSet('${s.pid}',${s.set})">补齐这套</button>`:s.state==='done'?`<button class="link-button" onclick="openPv('${s.id}')">查看图片</button>${viewOrdinaryRepeatAction(r,s)}`:'—'}</td></tr>`).join('')}</tbody></table></div></section>`}
 
 async function refreshWorkspacePage(){
  lastRefreshAt=Date.now();

@@ -1,5 +1,4 @@
 """Account-wide request pacing for Harness workers on one machine."""
-import fcntl
 import os
 from pathlib import Path
 import random
@@ -20,11 +19,20 @@ def wait_for_request_slot(url, deadline=None):
     rule = _RULES.get(urlsplit(url).path)
     if not rule:
         return True
+    from local_app.instance import InstanceLock
+    from local_app.config import UserError
     name, spacing = rule
-    with (Path(root) / f"kie-{name}.pace").open("a+b") as state:
-        while True:
-            fcntl.flock(state, fcntl.LOCK_EX)
-            try:
+    path = Path(root) / f"kie-{name}.pace"
+    while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        try:
+            lock = InstanceLock(path.with_suffix('.guard'))
+        except UserError:
+            time.sleep(.015)
+            continue
+        try:
+            with path.open('a+b') as state:
                 now = time.monotonic()
                 if deadline is not None and now >= deadline:
                     return False
@@ -41,10 +49,9 @@ def wait_for_request_slot(url, deadline=None):
                     state.write(str(now).encode("ascii"))
                     state.flush()
                     return True
-            finally:
-                fcntl.flock(state, fcntl.LOCK_UN)
-            if deadline is not None and now + delay >= deadline:
-                return False
-            # Sleeping outside the lock prevents queries from spinning or
-            # reserving stale future permits after a process is stopped.
-            time.sleep(delay + random.uniform(0, .025))
+        finally:
+            lock.close()
+        if deadline is not None and now + delay >= deadline:
+            return False
+        # Sleep without reserving a future permit or blocking other workers.
+        time.sleep(delay + random.uniform(0, .025))

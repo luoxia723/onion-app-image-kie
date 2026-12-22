@@ -233,3 +233,91 @@ def test_upload_create_poll_download_and_resume_without_new_task(tmp_path,model,
         assert result['state']['task_id']=='one-paid-task' and output.read_bytes()==image
         assert requests.count('/api/v1/jobs/createTask')==1
     finally:server.shutdown();server.server_close()
+
+
+def test_task_id_is_durable_before_progress_write(tmp_path,monkeypatch):
+    output=tmp_path/'image.png';ref=tmp_path/'ref.png'
+    Image.new('RGB',(80,45),'white').save(ref)
+    job={'slot':{'idx':1,'refs':[{'label':'参考图1','path':str(ref),'role':'首图'}],
+                 'prompt':'测试','prompt_origin':'manual','output':str(output)},
+         'placement':{'target_width':960,'target_height':540},'base':'https://unused.invalid',
+         'upload':'https://unused.invalid','image_model':MODEL,'upload_cache':str(tmp_path/'cache.json'),
+         'stop_marker':str(tmp_path/'STOP'),'query_only':False}
+    posts=[];saved=[]
+    def request(req,*args,**kwargs):
+        if req.full_url.endswith('/createTask'):
+            posts.append(req.full_url)
+            return {'data':{'taskId':'original'}}
+        return {'data':{'state':'success','resultJson':'{"resultUrls":["https://unused.invalid/result"]}'}}
+    def progress(stage):
+        if stage=='generating':
+            saved.append(render.load_task_state(render.task_state_path(output)).get('task_id'))
+            raise OSError('progress file busy')
+    monkeypatch.setattr(render,'request_json',request)
+    monkeypatch.setattr(render,'upload_references',lambda *args,**kwargs:['https://unused.invalid/reference.png'])
+    monkeypatch.setattr(render,'download_image',lambda url,path:Image.new('RGB',(80,45),'white').save(path))
+    assert generate(job,'offline-key',[],progress)['ok']
+    assert saved==['original'] and len(posts)==1
+
+
+def test_request_pacing_uses_separate_cross_platform_locks(tmp_path,monkeypatch):
+    import kie_pacing
+    import time
+    monkeypatch.setenv('ONION_KIE_PACING_DIR',str(tmp_path))
+    create='https://unused.invalid/api/v1/jobs/createTask'
+    query='https://unused.invalid/api/v1/jobs/recordInfo?taskId=first'
+    assert kie_pacing.wait_for_request_slot(create)
+    assert not kie_pacing.wait_for_request_slot(create,time.monotonic()+.01)
+    assert kie_pacing.wait_for_request_slot(query,time.monotonic()+.3)
+    assert not kie_pacing.wait_for_request_slot(query,time.monotonic()+.01)
+
+
+@pytest.mark.parametrize('wrong_task',[False,True])
+def test_lost_response_callback_verified_against_original_request(tmp_path,monkeypatch,wrong_task):
+    import hashlib,time,kie_mailbox
+    output=tmp_path/'source.png';ref=tmp_path/'ref.png'
+    Image.new('RGB',(80,45),'white').save(ref)
+    job={'slot':{'idx':1,'refs':[{'label':'参考图1','path':str(ref),'role':'首图'}],
+                 'prompt':'冻结的原始画面','prompt_origin':'manual','output':str(output)},
+         'placement':{'target_width':960,'target_height':540},'base':'https://api.kie.ai',
+         'receipt_service':'https://mailbox.invalid','upload':'https://unused.invalid','image_model':MODEL,
+         'upload_cache':str(tmp_path/'cache.json'),'stop_marker':str(tmp_path/'STOP'),'query_only':False}
+    posted=[];lookups=[];uploads=[]
+    def mailbox(base,route,body):
+        assert base=='https://mailbox.invalid'
+        if route=='ticket':
+            assert set(body)=={'id'}
+            return {'ticket':body['id']+'.'+str(int(time.time()+3600))+'.'+'a'*64}
+        assert set(body)=={'ticket','secret'}
+        assert hashlib.sha256(body['secret'].encode()).hexdigest()==body['ticket'].split('.')[0]
+        lookups.append(route)
+        return {'pending':True} if len(lookups)==1 else {'task_id':'offline-original'}
+    def request(req,*args,**kwargs):
+        if req.full_url.endswith('/createTask'):
+            payload=json.loads(req.data);posted.append(payload)
+            pending=render.load_task_state(render.task_state_path(output))
+            assert payload['callBackUrl']==kie_mailbox.callback_url(pending['mailbox'])
+            assert pending['mailbox']['secret'] not in payload['callBackUrl']
+            raise render.KieError('mock lost response',uncertain_submit=True)
+        assert req.method=='GET'
+        payload=json.loads(json.dumps(posted[0]))
+        if wrong_task:payload['input']['prompt']='另一张图'
+        return {'data':{'state':'success','taskId':'offline-original','param':json.dumps(payload),
+                        'createTime':time.time()*1000,'resultJson':'{"resultUrls":["https://unused.invalid/result"]}'}}
+    def upload(*args,**kwargs):
+        uploads.append(True);return ['https://unused.invalid/ref.png']
+    monkeypatch.setattr(kie_mailbox,'exchange',mailbox)
+    monkeypatch.setattr(render,'request_json',request)
+    monkeypatch.setattr(render,'upload_references',upload)
+    monkeypatch.setattr(render,'download_image',lambda url,path:Image.new('RGB',(80,45),'white').save(path))
+    def execute():return generate(job,'offline-key',[],lambda phase:None)
+    with pytest.raises(render.KieError):execute()
+    job['query_only']=True
+    with pytest.raises(render.KieError):execute()
+    if wrong_task:
+        with pytest.raises(render.KieError):execute()
+        assert not output.exists()
+    else:
+        result=execute()
+        assert result['state']['task_id']=='offline-original' and output.is_file()
+    assert len(posted)==len(uploads)==1 and lookups==['lookup','lookup']

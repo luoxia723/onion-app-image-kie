@@ -89,6 +89,7 @@ def build_create_request(
     input_urls: list[str] | None = None,
     model: str = MODEL,
     canvas_edit: bool = False,
+    callback_url: str | None = None,
 ) -> urllib.request.Request:
     normalize_resolution(resolution)
     from kie_model import provider_aspect_ratios, GPT_IMAGE_2, NANO_BANANA_REPAIR, NANO_CANVAS_RATIOS
@@ -108,7 +109,7 @@ def build_create_request(
     return json_request(
         f"{api_base.rstrip('/')}/api/v1/jobs/createTask",
         api_key,
-        {"model": model, "input": task_input},
+        {"model": model, "input": task_input, **({"callBackUrl":callback_url} if callback_url else {})},
     )
 
 
@@ -270,10 +271,16 @@ def load_task_state(path: Path) -> dict[str, Any]:
         return {}
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise KieError(f"invalid KIE task state {path}: {exc}", 1)
     if not isinstance(value, dict) or not value:
         raise KieError(f"invalid KIE task state {path}: expected a non-empty JSON object", 1)
+    history = value.get('attempt_history', [])
+    if (not isinstance(history, list) or any(not isinstance(item, dict) for item in history)
+            or not isinstance(value.get('reconciliation', {}), dict)
+            or (value.get('task_id') is not None and
+                (not isinstance(value['task_id'], str) or not value['task_id'].strip()))):
+        raise KieError("invalid KIE receipt fields", 1)
     return value
 
 
@@ -442,7 +449,12 @@ def obtain_result(args, api_base, upload_base, api_key, prompt, reference_paths,
         cache = json.loads(Path(cache_path).read_text()) if cache_path and Path(cache_path).is_file() else None
         urls = (upload(upload_base, api_key, reference_paths, args.retries, cache=cache)
                 if cache is not None else upload(upload_base, api_key, reference_paths, args.retries))
-        create_request=build_create_request(api_base,api_key,prompt,aspect_ratio,resolution,urls,**({'model':model} if model!=MODEL else {}),**({'canvas_edit':True} if canvas_edit else {}))
+        import kie_mailbox
+        service=kie_mailbox.service_for(api_base,getattr(args,'receipt_service',''))
+        box=kie_mailbox.prepare(service)
+        create_request=build_create_request(api_base,api_key,prompt,aspect_ratio,resolution,urls,
+            **({'model':model} if model!=MODEL else {}),**({'canvas_edit':True} if canvas_edit else {}),
+            **({'callback_url':kie_mailbox.callback_url(box)} if box else {}))
         with guard():
             request_body=json.loads(create_request.data)
             reconciliation=state.get('reconciliation')
@@ -451,6 +463,7 @@ def obtain_result(args, api_base, upload_base, api_key, prompt, reference_paths,
                      "submitted_at": time.time(), "attempt_history": state.get("attempt_history", []),
                      "timeout_restarts": state.get("timeout_restarts", 0),
                      "submission_signature":submission_signature(model,request_body['input'])}
+            if box:state['mailbox']=box
             if reconciliation:state['reconciliation']=reconciliation
             atomic_write_json(state_path, state)
             try:

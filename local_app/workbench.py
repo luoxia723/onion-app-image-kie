@@ -3,17 +3,18 @@ import copy
 import time
 from pathlib import Path
 from .config import ROOT,UserError,DEFAULT_IMAGE_MODEL
+from .scheduler import held
 
 class WorkbenchMixin:
     def task_summary(self,t):
         cached=self.summary_cache.get(t['id'])
         if cached and cached['revision']==t.get('revision',0):return cached
         r=t['rounds'][t['ri']];d=self.delivery_state(t,r)
-        active=any(s['state']=='generating' or s.get('local_processing') or s['state']=='queued' and not rr.get('paused') and not rr.get('stopped') for rr in t['rounds'] for s in rr['slots']) or any(rr.get('planning_status')=='running' or rr.get('planning_status')=='queued' and not rr.get('paused') and not rr.get('stopped') for rr in t['rounds'])
+        active=any(s['state']=='generating' or s.get('local_processing') or s['state']=='queued' and not held(rr,s) for rr in t['rounds'] for s in rr['slots']) or any(rr.get('planning_status')=='running' or rr.get('planning_status')=='queued' and not rr.get('paused') and not rr.get('stopped') for rr in t['rounds'])
         active=active or t.get('exporting',False)
         done=sum(s['state']=='done' for s in r['slots']);paused=r.get('paused',False)
         errors=sum(s['state'] in ('failed','blocked_first_failed') or s.get('delivery_eligible') is False for s in r['slots'])
-        status='正在保存图包' if t.get('exporting') else '正在处理' if active else '已暂停后续' if paused else '需要处理' if errors else '已保存 '+d['last_version'] if d['last_version'] and not d['has_changes'] else '已停止后续' if r.get('stopped') else '待挑选'
+        status='正在保存图包' if t.get('exporting') else '待核对回执' if r.get('submission_paused') else '正在处理' if active else '已暂停后续' if paused else '需要处理' if errors else '已保存 '+d['last_version'] if d['last_version'] and not d['has_changes'] else '已停止后续' if r.get('stopped') else '待挑选'
         category='running' if active else 'history' if t.get('archived') or d['last_version'] and not d['has_changes'] and not errors else 'attention'
         image=next((s for s in reversed(r['slots']) if s['state']=='done'),None)
         from .brand_logo import review_query
@@ -55,6 +56,7 @@ class WorkbenchMixin:
             if not version:raise UserError('图片版本不存在',404)
             from .brand_logo import review_query, review_switchable, reviewed_image, switchable
             result=copy.deepcopy(reviewed_image(version));result.pop('versions',None);result.pop('logo_review',None)
+            result.pop('provider_task_ids',None);result.pop('kie_receipt_copy',None)
             for key in ('id','pid','set','idx','first_id'):result[key]=s[key]
             for key in ('production_mode','template_id','parent_id','dependency_ids'):
                 if key in s:result[key]=copy.deepcopy(s[key])

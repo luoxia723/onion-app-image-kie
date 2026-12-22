@@ -178,32 +178,53 @@ async function repeatOrdinaryImage(id){
  const retry=imageRetry(r,slot);if(retry.disabled)return;
  if(retry.blocked)return retry.head&&openPv(retry.head.id);
  S.ordinaryImageActionPending=true;render();
- try{if(retry.query)await resumeImage(id);else await action('regenerate',{image_id:id,...(Number.isInteger(slot.att)?{expected_att:slot.att}:{})})}
+ try{await action(retry.query?'resume':'regenerate',{image_id:id,...(Number.isInteger(slot.att)?{expected_att:slot.att}:{})})}
  catch(error){report(error)}finally{S.ordinaryImageActionPending=false;render()}
 }
 async function redo(id){await action('regenerate',{image_id:id});render()}
-async function resumeImage(id){await action('resume',{image_id:id});render()}
-function confirmKieNotAccepted(){
- return window.confirm('请确认当前 KIE 账号的任务记录中没有受理这次请求。确认后将提交一次新的生图请求。');
+async function resumeImage(id){
+ const slot=R()?.slots.find(x=>x.id===id);
+ if(!slot||S.ordinaryImageActionPending)return;
+ try{await action('resume',{image_id:id,expected_att:slot.att});render()}catch(error){report(error)}
 }
-async function reconcileOrdinaryKie(id,version,taskId=null){
- const r=R(),slot=r?.slots.find(row=>row.id===id);
- if(S.ordinaryImageActionPending||!slot||slot.att!==version||r.generation_disabled)return;
- if(taskId===null&&!confirmKieNotAccepted())return;
- if(taskId!==null&&!taskId.trim())return toast('请填写 KIE 任务号');
+async function retryOrdinaryExport(id,att){
+ if(S.ordinaryImageActionPending)return;
  const epoch=viewEpoch;S.ordinaryImageActionPending=true;
  try{
-  await action(taskId===null?'retry-confirmed-submission':'attach-kie-receipt',
-   {image_id:id,expected_att:version,...(taskId===null?{confirmed_unaccepted:true}:{task_id:taskId.trim()})});
+  await action('retry-image-export',{image_id:id,expected_att:att});
   if(epoch===viewEpoch&&S.pv===id)await closePv();
-  if(epoch===viewEpoch)toast(taskId===null?'已提交重出':'已接回 KIE 任务，后台继续取图');
  }catch(error){if(epoch===viewEpoch)report(error)}
  finally{S.ordinaryImageActionPending=false;if(epoch===viewEpoch)render()}
+}
+async function recoverOrdinaryBatch(){
+ const round=R(),epoch=viewEpoch;
+ if(!round||round.generation_disabled||S.ordinaryImageActionPending)return;
+ const items=round.slots.filter(s=>['resume','export'].includes(kieRecoveryAction(s)))
+  .map(s=>({id:s.id,att:s.att,kind:kieRecoveryAction(s)}));
+ if(!items.length)return toast('当前没有可以续查或重新处理的图片。');
+ const batch={round:round.id,total:items.length,ok:0,errors:{},pending:true};
+ S.kieBatch=batch;S.ordinaryImageActionPending=true;render();
+ try{
+  for(const item of items){
+   if(epoch!==viewEpoch||R()?.id!==round.id||S.ordinaryStage!=='recovery')break;
+   const current=R().slots.find(s=>s.id===item.id);
+   if(!current||current.att!==item.att||kieRecoveryAction(current)!==item.kind){
+    batch.errors[item.id]='图片状态已变化，已跳过';continue;
+   }
+   try{
+    await action(item.kind==='resume'?'resume':'retry-image-export',{image_id:item.id,expected_att:item.att});
+    batch.ok++;
+   }catch(error){batch.errors[item.id]=error.status?error.message:'连接中断，请刷新确认本图状态。'}
+  }
+ }finally{
+  batch.pending=false;S.ordinaryImageActionPending=false;
+  if(epoch===viewEpoch)render();
+ }
 }
 async function retryXimalayaImage(id,method){
  const r=R(),slot=r?.slots.find(row=>row.id===id);
  if(!slot||!ximalayaIds(r.params).includes(slot.pid)||S.ordinaryImageActionPending)return;
- if(method==='retry-confirmed-submission')return reconcileOrdinaryKie(id,slot.att);
+ if(needsKieReceiptReview(slot))return;
  S.ordinaryImageActionPending=true;
  const task=S.cur;
  try{
@@ -421,7 +442,10 @@ async function boot(){
 }
 boot();
 
-async function pauseQueue(on){await action(on?'pause':'continue');render()}
+async function pauseQueue(on){
+ if(!on&&R()?.submission_paused&&!window.confirm('继续本轮尚未提交的图片？新生图可能扣费。已有请求只会继续查询，不会重复提交。'))return;
+ try{await action(on?'pause':'continue');render()}catch(error){report(error)}
+}
 function queueText(){const q=S.queue;if(q?.blocked_reason)return q.blocked_reason;if(q?.maintenance)return '正在进行本机数据维护，队列暂缓提交';return q&&(q.running||q.queued||q.waiting)?'出图中 '+q.running+' · 排队 '+(q.queued+q.waiting)+(q.paused?' · 已暂停':''):''}
 
 function syncPreviewState(){

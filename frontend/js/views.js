@@ -60,7 +60,9 @@ function workStatus(r){
  const currentWork=slots.filter(s=>['queued','generating'].includes(s.state));
  if(!r.paused&&!r.stopped&&r.planning_status==='queued'&&r.planning_retry_after>Date.now()/1000)title='后台将重试画面规划';
  if(r.params?.ximalaya_suite&&currentWork.some(s=>s.ximalaya_review?.status==='pending'))title='AI 正在审核首图';
+ if(!r.paused&&currentWork.length&&currentWork.every(s=>s.stage==='receipt_lookup'))title='正在自动查询';
  if(!r.paused&&!r.stopped&&!planning&&currentWork.length&&currentWork.every(s=>s.production_mode==='local_resize'))title=generating?'正在本机适配':'等待本机适配';
+ if(r.submission_paused)title=slots.some(s=>s.state==='queued'&&s.stage==='receipt_lookup')?'正在自动查询':'新生图已暂停，请检查连接';
  const detail='画面 '+planned+' / '+groups.size+' 套就绪 · 图片 '+done+' / '+slots.length+' 张完成'+(generating?' · '+generating+' 张处理中':'')+(waitingFirst?' · '+waitingFirst+' 张等待图 1':'');
  return{active,planning,generating,queued,done,total:slots.length,title,detail,waitingFirst};
 }
@@ -71,13 +73,15 @@ function kieRecoveryAction(row){
 }
 function needsKieReceiptReview(row){return ['blocked','reconcile'].includes(kieRecoveryAction(row))}
 function kieRecoveryStatus(row){
+ if(row.state==='queued'&&row.stage==='receipt_lookup')return '正在自动查询';
  if(row.provider_query_retry||row.state==='queued'&&row.stage==='query_retry')return '后台继续查询原任务';
- return ({reconcile:'等待回执核对',blocked:'KIE 回执待核对',resume:'待恢复查询',retry:'可重试'})[kieRecoveryAction(row)]||'';
+ return ({reconcile:'未收到生图回执',blocked:'KIE 回执待核对',resume:'待恢复查询',export:'待本机处理',retry:'可重试'})[kieRecoveryAction(row)]||'';
 }
 function waitLabel(r,s){
  if(s.state==='queued'&&r.paused)return'已暂停后续';
  const kieStatus=kieRecoveryStatus(s);
  if(kieStatus)return kieStatus;
+ if(s.state==='queued'&&r.submission_paused&&!s.resume&&!s.local_result_sha256&&s.production_mode!=='local_resize'&&!s.ximalaya_review)return '新生图已暂停';
  if(s.state==='queued'&&s.stage==='submit_retry')return'限流后自动重试';
  if(s.state==='queued'&&s.stage==='processing_retry')return'等待自动重试本机处理';
  if(s.state==='queued'&&s.stage==='visual_review_retry')return'等待自动重试审核';
@@ -98,7 +102,7 @@ function waitLabel(r,s){
 function viewWorkStatus(r){
  const status=workStatus(r);
  if(S.connectionLost)return`<span class="work-phase disconnected" role="status" title="请检查启动服务的窗口，连接恢复后会自动更新。">暂时无法连接本机服务 · 当前显示上次进度</span>`;
- if(!status.active&&!r.stopped&&!r.paused)return'';
+ if(!status.active&&!r.stopped&&!r.paused&&!r.submission_paused)return'';
  return`<span class="work-phase" id="pctx" role="status" title="${esc(status.detail)}${status.active?'。可以切换任务或关闭网页；请保持本机服务运行，不要关闭启动窗口、关机或休眠。':''}">${status.active?'<span class="phase-dot" aria-hidden="true"></span>':''}${esc(status.title)}</span>`;
 }
 function tRun(t){const r=t.rounds[t.ri];return !!t.background_running||['queued','running'].includes(r.planning_status)||r.slots.some(s=>s.state==="generating"||(s.state==="queued"&&!blocked(r,s)))}
@@ -132,7 +136,7 @@ function viewHead(){
 
  if(['pick','dl'].includes(S.view)&&t){
   const round=R(),status=workStatus(round),complete=status.done===status.total,channel=round.params.channel||((round.params.pids||[]).length?plOf(round.params.pids[0])?.category:'');
-  const queueActions=status.active||round.paused?`${!round.stopped?`<button onclick="pauseQueue(${!round.paused})">${round.paused?'继续队列':'暂停后续'}</button>`:''}<button id="stopbtn" ${round.stopped?'disabled':''} onclick="stopRest()">${round.stopped?'已停止后续':'停止后续提交'}</button>`:'';
+  const queueActions=round.submission_paused&&!round.stopped&&!round.slots.some(s=>s.state==='queued'&&s.stage==='receipt_lookup')?'<button onclick="pauseQueue(false)">继续新生图</button>':status.active||round.paused?`${!round.stopped?`<button onclick="pauseQueue(${!round.paused})">${round.paused?'继续队列':'暂停后续'}</button>`:''}<button id="stopbtn" ${round.stopped?'disabled':''} onclick="stopRest()">${round.stopped?'已停止后续':'停止后续提交'}</button>`:'';
   const rounds=t.rounds.length>1?`<label>修改记录<select id="roundSel" onchange="setRound(+this.value)">${t.rounds.map((entry,index)=>`<option value="${index}" ${index===t.ri?'selected':''}>${esc(roundLabel(entry,index,t.rounds.length))}</option>`).reverse().join('')}</select></label>`:'';
   return`<header class="head pick-head review-page-head" id="head"><div class="pick-heading"><button class="review-back" aria-label="返回制作任务" title="返回制作任务" onclick="openWorkspacePage('tasks')">←</button><h1 id="title" tabindex="-1">${esc(tName(t))}</h1><span class="page-context">${esc([Array.isArray(channel)?'多渠道':channel,round.params.image_form].filter(Boolean).join(' · '))}</span><span class="pick-progress ${complete?'complete':'pending'}" id="progtx"><strong>${complete?status.total:status.done+' / '+status.total}</strong><span>${complete?'张已生成':'张完成'}</span></span>${typeof round.simulation==='boolean'?`<span class="mode-pill">${round.simulation?'模拟图片':'真实制作'}</span>`:''}${viewWorkStatus(round)}</div>${S.view==='pick'&&typeof viewOrdinaryStageTabs==='function'?viewOrdinaryStageTabs(R()):''}<div class="pick-head-actions"><button id="redo" onclick="editRedo()">修改配置</button>${queueActions}${!onlyXimalaya(round.params)&&t.pkgs.length?'<button class="resave-package" onclick="dlAll(false)">检查并重新保存</button>':''}<details class="pick-more" ${S.pickMore?'open':''} ontoggle="S.pickMore=this.open"><summary aria-label="任务更多操作">⋯</summary><div><button id="dup" onclick="dupTask()">复制为新任务</button>${t.pkgs.length?'<button onclick="go(\'dl\')">交付记录</button>':''}${rounds}</div></details></div></header>`;
  }
@@ -391,6 +395,7 @@ function cellHtml(r,s){
 
  if(invalid||r.generation_disabled)actions=`<div class="sample-actions"><button onclick="editRedo()">按新规则重新制作</button></div>`;
  else if(needsKieReceiptReview(s))actions=viewOrdinaryKieRecovery(r,s);
+ else if(kieRecoveryAction(s)==='export')actions=viewLocalRecovery(s);
  else if(failed){const retry=imageRetry(r,s),planning=s.reason_code==='planning_failed';actions=`<div class="sample-actions"><button data-redo="${s.id}" ${retry.disabled?'disabled':''} onclick="${planning?'retryPlanning()':retry.blocked?"openPv('"+retry.head?.id+"')":retry.query?"resumeImage('"+s.id+"')":"repairSet('"+s.pid+"',"+s.set+")"}">${planning?'重试规划':retry.blocked?(s.production_mode?'查看来源图片':'查看图 1'):retry.query?'恢复查询':'补齐'}</button></div>`}
  return`<div class="sample-unit"><div class="cell ${invalid?'delivery-invalid':failed?'fail':s.state==='done'?'done':waiting?'wait':'gen'}" style="aspect-ratio:${p.target_width}/${p.target_height};--image-ratio:${p.target_width/p.target_height}" data-slot="${s.id}" data-st="${s.state}" title="${esc(failed?failMsg(r,s):s.state==='done'?'已完成':waitLabel(r,s))}" ${s.state==='done'?`role="button" tabindex="0" aria-label="套 ${s.set} · ${esc(pname(p))} 图 ${s.idx}，查看大图" onclick="openPv('${s.id}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openPv('${s.id}')}"`:`role="img" aria-label="${label}"`}>${content}</div>${actions}${s.production_mode?`<div class="sample-caption">${({first_template:'首模板',template_extension:'模板扩展',local_resize:'本机适配'})[s.production_mode]}</div>`:p.image_count>1?`<div class="sample-caption">图 ${s.idx}</div>`:''}</div>`;
 }
@@ -633,33 +638,20 @@ function ximalayaStatus(r,s){
  if(s.state==='done')return status==='approved'?'AI 审核通过':status==='simulated'?'模拟成品':'已完成';
  return s.state==='failed'&&!status?'生成未完成':waitLabel(r,s);
 }
-function setKieReceiptDraft(key,value){
- S.kieReceiptDrafts??={};S.kieReceiptDrafts[key]=value;
-}
-function viewKieReceiptRecovery(scope,location,attach,retry,disabled){
- const key=('kie-'+scope).replace(/[^a-zA-Z0-9_-]/g,'_');
- const blocked=disabled?'disabled':'';
- return `<section class="kie-receipt-recovery" aria-label="核对 KIE 回执">
-  <p>在 <a href="https://kie.ai/logs" target="_blank" rel="noopener">KIE 任务记录</a>查到任务号后，可以接回原图。</p>
-  <form onsubmit="event.preventDefault();${attach}">
-   <label for="${key}-${location}">KIE 任务号</label>
-   <div class="input-action"><input id="${key}-${location}" name="task_id" maxlength="200" required autocomplete="off" spellcheck="false" value="${esc(S.kieReceiptDrafts?.[key]||'')}" ${blocked} oninput="setKieReceiptDraft('${key}',this.value)"><button type="submit" ${blocked}>接回任务</button></div>
-  </form>
-  <button type="button" class="link-button" ${blocked} onclick="${retry}">确认未受理后重出</button>
- </section>`;
-}
 function viewMissingKieReceipt(){
- return '<section class="kie-receipt-recovery" role="status"><p>本机 KIE 回执缺失或无法读取。请核对 <a href="https://kie.ai/logs" target="_blank" rel="noopener">KIE 任务记录</a>，或恢复包含回执的备份。</p></section>';
+ return '<section class="kie-receipt-recovery" role="status"><p>本机回执缺失或损坏。请保留原保存目录，或恢复包含回执的备份。</p></section>';
+}
+function viewLocalRecovery(s){
+ return `<button type="button" ${S.ordinaryImageActionPending?'disabled':''} onclick="retryOrdinaryExport('${s.id}',${s.att})">重试本机处理</button>`;
 }
 function viewOrdinaryKieRecovery(r,s,location='card'){
  if(kieRecoveryAction(s)==='blocked')return viewMissingKieReceipt();
- const call=`reconcileOrdinaryKie('${s.id}',${s.att}`;
- return viewKieReceiptRecovery([S.cur,r.id,s.id,s.att].join('-'),location,
-  call+',this.elements.task_id.value)',call+')',S.ordinaryImageActionPending||r.generation_disabled||S.previewStale&&location==='detail');
+ return '<section class="kie-receipt-recovery" role="status">暂时没有可查询的回执，已保留原请求，不会重复提交。</section>';
 }
 function viewXimalayaRecovery(r,s,location='card'){
  const status=s.ximalaya_review?.status;
  if(needsKieReceiptReview(s))return viewOrdinaryKieRecovery(r,s,location);
+ if(kieRecoveryAction(s)==='export')return viewLocalRecovery(s);
  if(s.state==='failed'&&s.reason_code==='local_export')return `<button onclick="retryXimalayaImage('${s.id}','retry-image-export')">重试导出</button>`;
  if(status==='needs_review'||status==='unavailable'||status==='pending'&&s.state==='stopped')return `<button onclick="retryXimalayaImage('${s.id}','retry-ximalaya-review')">重试审核</button>`;
  if(status==='rejected')return `<button onclick="retryXimalayaImage('${s.id}','regenerate')" title="用同一文案和画面设定重出首图">修复首图</button>`;

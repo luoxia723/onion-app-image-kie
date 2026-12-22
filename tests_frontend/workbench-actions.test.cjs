@@ -143,9 +143,9 @@ test('喜马拉雅区分等待提交、正在提交、自动查询和回执待�
  assert.match(card(),/后台继续查询原任务/);
  assert.doesNotMatch(card(),/恢复查询|确认未受理后重出/);
  run('Object.assign(R().slots[1],{state:"failed",submission_unverified:true})');
- assert.match(card(),/等待回执核对/);
- assert.match(card(),/href="https:\/\/kie\.ai\/logs"/);
- assert.match(card(),/确认未受理后重出/);
+ assert.match(card(),/未收到生图回执/);
+ assert.match(card(),/不会重复提交/);
+ assert.doesNotMatch(card(),/name="task_id"|管理员|核对单/);
  assert.doesNotMatch(card(),/恢复查询/);
 });
 
@@ -176,30 +176,14 @@ test('信息流成品目录合并喜马拉雅，双尺寸验收后可和普通�
  assert.equal(calls[2].adopted,false);
 });
 
-test('回执待核对的尺寸仅在明确确认后提交同一版本的补跑请求',async()=>{
- const {ctx,run,calls}=setup();
- run('R().params.ximalaya_suite=true;plOf("second").platform="喜马拉雅";Object.assign(R().slots[1],{state:"failed",att:3,submission_unverified:true})');
- const retry='retryXimalayaImage("second","retry-confirmed-submission")';
- ctx.window.confirm=()=>false;
- await run(retry);
- assert.equal(calls.length,0);
- ctx.window.confirm=()=>true;
- await run(retry);
- assert.deepEqual({...calls[0]},{name:'retry-confirmed-submission',image_id:'second',expected_att:3,confirmed_unaccepted:true});
- assert.equal(calls.length,1);
-});
-
-test('普通卡片和进度页可接回 KIE 任务，发送版本及任务号',async()=>{
- const {ctx,run,calls}=setup();
- ctx.window.confirm=()=>{throw new Error('接回原任务不应提示重出')};
+test('普通卡片和进度页不再要求用户提供供应商编号',()=>{
+ const {run,calls}=setup();
  run('Object.assign(R().slots[0],{state:"failed",att:3,submission_unverified:true})');
  for(const markup of [run('cellHtml(R(),R().slots[0])'),run('viewOrdinaryProgress()')]){
-  assert.match(markup,/KIE 任务号/);
-  assert.match(markup,/接回任务/);
-  assert.match(markup,/确认未受理后重出/);
+  assert.match(markup,/不会重复提交/);
+  assert.doesNotMatch(markup,/name="task_id"|核对单|管理员|kie.ai\/logs/);
  }
- await run('reconcileOrdinaryKie("first",3," kie-previous-task ")');
- assert.deepEqual({...calls[0]},{name:'attach-kie-receipt',image_id:'first',expected_att:3,task_id:'kie-previous-task'});
+ assert.equal(calls.length,0);
 });
 
 test('无可用回执时各页面都提示核对或恢复备份',()=>{
@@ -215,4 +199,57 @@ test('轮询后可定位原来的套图复选框和版位目录焦点',()=>{
  const {run}=setup();
  assert.equal(run('trapRef({dataset:{sel:"first::1"}})'),'[data-sel="first::1"]');
  assert.equal(run('trapRef({dataset:{pickPlacement:"first"}})'),'[data-pick-placement="first"]');
+});
+
+test('异常处理仅查询已有任务，跳过结果不明和坏回执，不批量重出',async()=>{
+ const {run,calls}=setup();
+ run(`Object.assign(R(),{submission_paused:true,uncertain_submissions:3});
+      Object.assign(R().slots[0],{state:'failed',att:2,kie_recovery_action:'resume'});
+      Object.assign(R().slots[1],{state:'failed',att:3,kie_recovery_action:'reconcile',kie_issue:'提交连接中断',kie_submitted_at:1797900000});
+      Object.assign(R().slots[2],{state:'failed',att:4,kie_recovery_action:'blocked'});
+      setOrdinaryStage('recovery')`);
+ const html=run('viewOrdinaryWorkspace()');
+ assert.match(run('viewOrdinaryStageTabs(R())'),/异常处理/);
+ assert.match(html,/已暂停|已暂缓/);assert.match(html,/提交连接中断/);
+ assert.match(html,/批量恢复/);assert.match(html,/核对提示词/);assert.match(html,/恢复包含回执的备份/);
+ assert.equal(calls.length,0);
+ await run('recoverOrdinaryBatch()');
+ assert.deepEqual(calls.map(x=>({...x})),[{name:'resume',image_id:'first',expected_att:2}]);
+});
+
+test('待重试本地处理的图片只提供复用原图入口，确认后才继续新提交',async()=>{
+ const {ctx,run,calls}=setup();
+ run(`Object.assign(R(),{submission_paused:true,uncertain_submissions:3});
+      Object.assign(R().slots[0],{state:'stopped',att:1,kie_recovery_action:'export'})`);
+ const card=run('cellHtml(R(),R().slots[0])');
+ assert.match(card,/重试本机处理/);assert.doesNotMatch(card,/repairSet|重出本张/);
+ ctx.window.confirm=()=>false;await run('pauseQueue(false)');assert.equal(calls.length,0);
+ ctx.window.confirm=()=>true;await run('pauseQueue(false)');assert.equal(calls[0].name,'continue');
+});
+
+test('批量恢复部分失败后继续核对，错误留在对应行，离开页面后停止',async()=>{
+ const {run,calls}=setup();
+ run(`setOrdinaryStage('recovery');
+     for(const s of R().slots)Object.assign(s,{state:'failed',att:1,kie_recovery_action:'resume'});
+     action=async(name,data)=>{
+      calls.push({name,...data});
+      if(data.image_id==='first') throw Object.assign(new Error('版本已变化'),{status:409});
+      if(data.image_id==='second')viewEpoch++;
+     }`);
+ await run('recoverOrdinaryBatch()');
+ assert.equal(calls.length,2);
+ assert.equal(run('S.ordinaryImageActionPending'),false);
+ assert.equal(run('S.kieBatch.ok'),1);
+ assert.match(run('viewRecoveryCenter(R())'),/版本已变化/);
+});
+
+test('同事不需要提供编号或文件即可查看自动查询进度',()=>{
+ const {run,calls}=setup();
+ run(`Object.assign(R(),{submission_paused:true,uncertain_submissions:3});
+      Object.assign(R().slots[0],{state:'queued',att:2,stage:'receipt_lookup',resume:true,receipt_checks:1,retry_after:1797900000});
+      setOrdinaryStage('recovery')`);
+ const html=run('viewRecoveryCenter(R())');
+ assert.match(html,/自动查询中/);assert.match(html,/无需操作/);
+ assert.doesNotMatch(html,/核对单|管理员|name="task_id"|kie.ai\/logs/);
+ assert.equal(calls.length,0);
 });
