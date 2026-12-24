@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import io
 import ipaddress
 import json
@@ -118,13 +119,13 @@ def build_status_request(api_base: str, api_key: str, task_id: str) -> urllib.re
     return json_request(f"{api_base.rstrip('/')}/api/v1/jobs/recordInfo?{query}", api_key, method="GET")
 
 
-def build_upload_request(upload_base: str, api_key: str, path: Path) -> urllib.request.Request:
+def build_upload_request(upload_base: str, api_key: str, path: Path, *, content=None) -> urllib.request.Request:
+    content = path.read_bytes() if content is None else content
     mime_type = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
-    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
     payload = {
-        "base64Data": f"data:{mime_type};base64,{encoded}",
+        "base64Data": f"data:{mime_type};base64," + base64.b64encode(content).decode("ascii"),
         "uploadPath": "onion-ad/references",
-        "fileName": hashlib.sha256(path.read_bytes()).hexdigest() + path.suffix.lower(),
+        "fileName": hashlib.sha256(content).hexdigest() + path.suffix.lower(),
     }
     return json_request(f"{upload_base.rstrip('/')}/api/file-base64-upload", api_key, payload)
 
@@ -158,18 +159,21 @@ def _raise_for_api_code(body: dict[str, Any], operation: str) -> None:
     raise KieError(f"{operation} failed ({numeric}): {message}", 3, **metadata)
 
 
+def _loopback_proxy():
+    proxy = urllib.request.getproxies().get('https', '')
+    try:
+        host = urllib.parse.urlsplit(proxy if '://' in proxy else '//' + proxy).hostname
+        return host == 'localhost' or bool(host and ipaddress.ip_address(host).is_loopback)
+    except ValueError:
+        return False
+
+
 def _open_kie_json(req: urllib.request.Request, timeout: float):
     target = urllib.parse.urlsplit(req.full_url)
-    if target.scheme == 'https' and target.netloc.lower() in ('api.kie.ai', 'api.kie.ai:443'):
-        proxy = urllib.request.getproxies().get('https', '')
-        try:
-            host = urllib.parse.urlsplit(proxy if '://' in proxy else '//' + proxy).hostname
-            loopback = host == 'localhost' or bool(host and ipaddress.ip_address(host).is_loopback)
-        except ValueError:
-            loopback = False
-        if loopback:
-            # Route before sending. An ambiguous paid POST cannot be replayed via another path.
-            return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout)
+    if (target.scheme == 'https' and target.netloc.lower() in ('api.kie.ai', 'api.kie.ai:443')
+            and _loopback_proxy()):
+        # Route before sending. An ambiguous paid POST cannot be replayed via another path.
+        return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout)
     return urllib.request.urlopen(req, timeout=timeout)
 
 
@@ -182,6 +186,7 @@ def request_json(
     request_timeout: float = 300,
     retry_deadline: float | None = None,
     before_send=None,
+    upload_opener=None,
 ) -> dict[str, Any]:
     waits = [1, 3, 9]
     from kie_pacing import wait_for_request_slot
@@ -193,13 +198,18 @@ def request_json(
             remaining = retry_deadline - time.monotonic() if retry_deadline is not None else request_timeout
             if remaining <= 0:
                 raise KieError(f"{operation} exceeded its query time budget", 3)
-            with _open_kie_json(req, timeout=min(request_timeout, remaining)) as resp:
+            with (upload_opener or _open_kie_json)(req, timeout=min(request_timeout, remaining)) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
             if not isinstance(body, dict):
                 raise KieError(f"{operation} returned non-object JSON", 3)
             _raise_for_api_code(body, operation)
             return body
         except urllib.error.HTTPError as exc:
+            if upload_opener is not None:
+                # No task ID to recover here. Discard error bodies and let only
+                # the upload-specific policy decide whether a retry is safe.
+                exc.close()
+                raise KieError('Upload HTTP error', http_status=exc.code) from None
             raw = exc.read().decode("utf-8", errors="replace")
             try:error_body=json.loads(raw)
             except (ValueError,TypeError):error_body={}
@@ -216,7 +226,7 @@ def request_json(
                 time.sleep(min(wait, max(0, retry_deadline - time.monotonic())) if retry_deadline is not None else wait)
                 continue
             raise KieError(f"{operation} failed: HTTP {exc.code}: {raw[:500]}", 3, **metadata)
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as exc:
             if retry_network and attempt < retries:
                 wait = waits[min(attempt - 1, len(waits) - 1)]
                 log("WARN", f"{operation} network error; retrying in {wait}s ({attempt}/{retries})")
@@ -231,7 +241,7 @@ def request_json(
                 transport_error=type(reason).__name__,
                 transport_errno=errno if type(errno) is int else None,
             )
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise KieError(f"{operation} returned invalid JSON: {exc}", 3)
     raise KieError(f"{operation} failed after {retries} attempts", 3)
 
@@ -317,6 +327,122 @@ def submission_signature(model, task_input):
 
 
 UPLOAD_CACHE: dict[str, str] = {}
+UPLOAD_WAITS = (1, 3)
+
+_UPLOAD_MESSAGES = {
+    'upload_auth': '上传认证失败，请检查 KIE Key 是否正确或已失效',
+    'upload_forbidden': '上传被拒绝，请检查 KIE 权限或网络访问策略',
+    'upload_credit': '上传服务提示额度不足，请检查 KIE 账户',
+    'upload_limit': '上传请求受限，请稍后再试',
+    'upload_endpoint': '上传接口地址有误，请检查图片生成设置中的上传接口',
+    'upload_redirect': '上传接口返回重定向，已停止发送，请检查上传地址',
+    'upload_format': '上传格式不受支持，请检查图片格式',
+    'upload_size': '文件过大，请压缩后再试（本机上限 10 MB）',
+    'upload_empty': '文件为空，请重新选择参考图',
+    'upload_file': '本机文件不存在或无法读取，请检查保存位置与文件权限',
+    'upload_dns': '无法解析上传域名，请检查 DNS 和上传地址',
+    'upload_tls': '上传证书或 TLS 校验失败，请检查系统时间、证书和代理',
+    'upload_timeout': '上传超时，请检查网络和 HTTPS 代理',
+    'upload_network': '上传连接中断，请检查网络和 HTTPS 代理',
+    'upload_proxy': '代理要求认证，请检查系统代理',
+    'upload_service': '上传服务暂时不可用，请稍后再试',
+    'upload_response': '上传服务未返回有效的图片地址，请检查上传接口',
+    'upload_rejected': '上传请求被拒绝，请检查文件和上传接口',
+}
+
+
+class UploadError(KieError):
+    """Only these controlled messages may cross the worker/API boundary."""
+    def __init__(self, reason, *, http_status=None, provider_code=None, attempts=0):
+        self.reason_code = reason
+        self.attempts = attempts
+        detail = _UPLOAD_MESSAGES[reason]
+        if http_status:
+            detail += f'（HTTP {http_status}）'
+        elif provider_code:
+            detail += f'（KIE {provider_code}）'
+        if attempts > 1:
+            detail += f'，已尝试 {attempts} 次'
+        super().__init__(detail, http_status=http_status, provider_code=provider_code)
+
+
+def _upload_reason(exc):
+    code = exc.http_status or exc.provider_code
+    if code:
+        if 300 <= code < 400:return 'upload_redirect'
+        if code in (408, 504):return 'upload_timeout'
+        if code in (425, 429):return 'upload_limit'
+        if 500 <= code < 600:return 'upload_service'
+        return {400:'upload_rejected', 401:'upload_auth', 402:'upload_credit', 403:'upload_forbidden',
+                404:'upload_endpoint', 405:'upload_endpoint', 407:'upload_proxy', 413:'upload_size',
+                415:'upload_format', 422:'upload_format'}.get(code, 'upload_rejected')
+    if exc.transport_error in ('SSLCertVerificationError', 'SSLError', 'CertificateError'):return 'upload_tls'
+    if exc.transport_error in ('TimeoutError','timeout'):return 'upload_timeout'
+    if exc.transport_error == 'gaierror':return 'upload_dns'
+    return 'upload_network' if exc.transport_error else 'upload_response'
+
+
+class _NoUploadRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def valid_upload_url(url):
+    if not isinstance(url,str) or not url or any(ord(c)<=32 for c in url):return False
+    try:
+        parsed=urllib.parse.urlsplit(url)
+        return bool(parsed.scheme in ('https','http') and parsed.hostname and not parsed.username and not parsed.password)
+    except ValueError:
+        return False
+
+
+def upload_content(base, key, path, content, retries, *, before_send=None, on_retry=None, timeout=30, on_route=None):
+    """Retry only the pre-create upload. Never replay createTask on another route."""
+    if not content:raise UploadError('upload_empty')
+    if len(content)>MAX_REFERENCE_BYTES:raise UploadError('upload_size')
+    base=base.rstrip('/')
+    target=urllib.parse.urlsplit(base)
+    official=target.scheme=='https' and target.netloc.lower() in ('kieai.redpandaai.co','kieai.redpandaai.co:443')
+    if (official and target.path) or base.lower().endswith('/api/file-base64-upload'):
+        raise UploadError('upload_endpoint')
+    local_proxy=official and _loopback_proxy()
+    direct=local_proxy
+    attempts=max(1,min(retries,1+len(UPLOAD_WAITS)))
+    for i in range(attempts):
+        if before_send:before_send()
+        if on_route:on_route('不使用本地 HTTPS 代理' if direct else '按系统网络设置')
+        # urllib mutates proxied Request instances. Use a fresh request on every attempt.
+        req=build_upload_request(base,key,path,content=content)
+        handlers=[_NoUploadRedirect()]
+        if direct:handlers.append(urllib.request.ProxyHandler({}))
+        opener=urllib.request.build_opener(*handlers)
+        try:
+            body=request_json(req,1,operation='upload reference',request_timeout=timeout,upload_opener=opener.open)
+            data=body.get('data')
+            if isinstance(data,dict):
+                for field in ('downloadUrl','fileUrl'):
+                    if valid_upload_url(data.get(field)):
+                        return data[field]
+            raise KieError('No usable upload URL')
+        except (OSError,http.client.HTTPException) as exc:
+            # TLS handshake/read errors can also surface without a URLError wrapper.
+            failure=KieError('Upload transport error',transport_error=type(exc).__name__)
+        except KieError as exc:
+            failure=exc
+        reason=_upload_reason(failure)
+        error=UploadError(reason,http_status=failure.http_status,provider_code=failure.provider_code,attempts=i+1)
+        transient=reason in ('upload_timeout','upload_dns','upload_network','upload_service','upload_limit','upload_response')
+        if not transient or i+1>=attempts:
+            raise error from None
+        if local_proxy and failure.transport_error and reason in ('upload_timeout','upload_dns','upload_network'):
+            # Only switch routes for a transport failure, never a server denial.
+            direct=not direct
+        if on_retry:on_retry()
+        time.sleep(UPLOAD_WAITS[i])
+
+
+def upload_cache_scope(base, key):
+    return hashlib.sha256((base.rstrip('/')+'\0'+key).encode()).hexdigest()
 
 
 def upload_references(
@@ -325,26 +451,22 @@ def upload_references(
     paths: list[Path],
     retries: int,
     cache: dict[str, str] | None = None,
+    *, before_send=None, on_retry=None,
 ) -> list[str]:
     cache = cache if cache is not None else UPLOAD_CACHE
-    urls: list[str] = []
+    urls = []
+    scope = upload_cache_scope(upload_base, api_key)
     for path in paths:
-        size = path.stat().st_size
-        if size <= 0 or size > MAX_REFERENCE_BYTES:
-            raise KieError(f"reference image must be between 1 byte and 10MB: {path}", 1)
-        digest = sha256_file(path)
-        if digest not in cache:
-            body = request_json(
-                build_upload_request(upload_base, api_key, path),
-                retries,
-                operation=f"upload reference {path.name}",
-            )
-            data = body.get("data") or {}
-            url = data.get("downloadUrl") or data.get("fileUrl")
-            if not url:
-                raise KieError(f"upload reference {path.name} returned no download URL", 3)
-            cache[digest] = str(url)
-        urls.append(cache[digest])
+        try:
+            if path.stat().st_size > MAX_REFERENCE_BYTES:raise UploadError('upload_size')
+            content = path.read_bytes()
+        except OSError:
+            raise UploadError('upload_file') from None
+        identity = scope + '-' + hashlib.sha256(content).hexdigest()
+        if not valid_upload_url(cache.get(identity)):
+            cache[identity] = upload_content(upload_base, api_key, path, content, retries,
+                                              before_send=before_send, on_retry=on_retry)
+        urls.append(cache[identity])
     return urls
 
 

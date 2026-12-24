@@ -274,3 +274,18 @@ def test_mailbox_wait_restarts_and_only_queries_existing_images(engine,monkeypat
     assert not r['submission_paused']
     assert sorted(i for i,q in calls if not q)==[1,2,3,4]
     assert sorted(i for i,q in calls if q)==[1,2,3]
+
+
+@pytest.mark.parametrize('code,expected',[
+    ('authentication_failed','拒绝访问'),
+    ('insufficient_credits','积分不足'),
+    ('request_rejected','模型和素材设置'),
+])
+def test_create_rejection_stays_separate_from_upload_errors(engine,monkeypatch,code,expected):
+    t,r,s=planned(engine)
+    def worker(command,**kwargs):
+        app.atomic(Path(command[-1]).with_suffix('.result.json'),dict(ok=False,reason=code,state={},failed_references=[]))
+        return SimpleNamespace(communicate=lambda:(b'',b''))
+    monkeypatch.setattr(app.subprocess,'Popen',worker)
+    engine.generate(t,r,s,(t['id'],r['id'],s['id']))
+    assert s['state']=='failed' and expected in s['msg'] and '上传' not in s['msg']

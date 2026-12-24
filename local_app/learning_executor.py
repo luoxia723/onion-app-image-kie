@@ -356,7 +356,7 @@ class LearningExecutor:
         args=SimpleNamespace(image_model=model,retries=1,poll_timeout=poll_timeout,canvas_edit=canvas_edit,receipt_service=service)
         deadline=time.monotonic()+timeout
         cache_path=Path(job.get('upload_cache') or output.parent/'reference-upload-cache.json')
-        cache_scope=hashlib.sha256((upload_base+'\0'+api_key).encode()).hexdigest()
+        cache_scope=render.upload_cache_scope(upload_base,api_key)
         def upload(base,key,images,retries,cache=None):
             urls=[]
             for image in images:
@@ -366,10 +366,15 @@ class LearningExecutor:
                     with _cache_lock(cache_path.with_suffix('.guard'),stop_event,marker):
                         saved=_upload_cache(cache_path)
                         record=saved.get(identity)
-                    if (isinstance(record,dict) and isinstance(record.get('url'),str)
-                            and type(record.get('at')) in (int,float) and time.time()-record['at']<20*3600):
+                    if (isinstance(record,dict) and render.valid_upload_url(record.get('url'))
+                            and type(record.get('at')) in (int,float) and 0<=time.time()-record['at']<20*3600):
                         urls.append(record['url']);continue
-                    url=render.upload_references(base,key,[image],retries,cache={})[0]
+                    try:
+                        url=render.upload_references(base,key,[image],3,cache={},
+                            before_send=lambda:_check_stop(stop_event,marker))[0]
+                    except render.UploadError as exc:
+                        raise LearningExecutionError(f'参考图 {len(urls)+1} {exc}。未提交生图。',
+                                                     reason_code=exc.reason_code) from None
                     with _cache_lock(cache_path.with_suffix('.guard'),stop_event,marker):
                         saved=_upload_cache(cache_path)
                         saved[identity]={'url':url,'at':time.time()};render.atomic_write_json(cache_path,saved)

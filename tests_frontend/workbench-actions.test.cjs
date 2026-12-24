@@ -253,3 +253,14 @@ test('同事不需要提供编号或文件即可查看自动查询进度',()=>{
  assert.doesNotMatch(html,/核对单|管理员|name="task_id"|kie.ai\/logs/);
  assert.equal(calls.length,0);
 });
+
+test('上传失败单独列出原因，不能误报正在查询或重复提交',()=>{
+ const {run,calls}=setup();
+ run(`Object.assign(R().slots[0],{state:'failed',reason_code:'upload_forbidden',msg:'参考图 1 上传被拒绝（HTTP 403），未提交生图。',att:2})`);
+ const html=run('viewRecoveryCenter(R())');
+ assert.match(html,/上传失败 1 张/);assert.match(html,/HTTP 403/);assert.match(html,/未提交生图/);
+ assert.match(html,/检查上传设置/);
+ assert.doesNotMatch(html,/自动查询并取回原图|恢复查询|批量恢复|重新生成可能扣费/);
+ assert.match(run('cellHtml(R(),R().slots[0])'),/上传失败/);
+ assert.equal(calls.length,0);
+});

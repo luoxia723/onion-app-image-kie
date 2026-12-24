@@ -64,8 +64,34 @@ async function saveCfg(){
   toast(CFG.simulation?'已保存 · 模拟预览':'已保存 · 真实生图已启用');
  }catch(e){if(epoch===viewEpoch)report(e)}finally{busy=false;S.settingsSaving=false;if(form?.isConnected)form.disabled=false;if(button?.isConnected)button.disabled=false}
 }
-function imageKeyEntered(){if($('#kiekey').value.trim())$('#cfgimagemode').value='real'}
-async function testConn(){const key=$('#kiekey').value,epoch=viewEpoch,button=$('#kietest');button.disabled=true;try{const result=await request('/settings/test','POST',{kie_api_key:key,kie_base_url:$('#kbase').value});if(epoch!==viewEpoch||$('#kietest')!==button||!S.cfgOpen&&S.view!=='settings')return;CONN.kie=result.key_status==='connected'?'ok':'bad';$('#kiest').textContent=result.message_zh;$('#kiest').className=result.key_status==='connected'?'ok':'ng'}finally{if(button?.isConnected)button.disabled=false}}
+function clearUploadStatus(){
+ const label=$('#uploadstatus');
+ if(label){label.textContent='';label.className=''}
+}
+function imageKeyEntered(){
+ if($('#kiekey').value.trim())$('#cfgimagemode').value='real';
+ CONN.kie=null;
+ const label=$('#kiest');if(label){label.textContent='尚未测试余额';label.className=''}
+ clearUploadStatus();
+}
+async function testUpload(){
+ const button=$('#uploadtest'),label=$('#uploadstatus'),epoch=viewEpoch;
+ if(!button||button.disabled||!label||S.settingsSaving)return;
+ const key=$('#kiekey').value,base=$('#kup').value;
+ const active=()=>epoch===viewEpoch&&$('#uploadtest')===button&&(S.cfgOpen||S.view==='settings')&&$('#kiekey').value===key&&$('#kup').value===base;
+ button.disabled=true;label.className='';label.textContent='正在上传内置测试图…';
+ try{
+  const result=await request('/settings/test-upload','POST',{kie_api_key:key,kie_upload_base_url:base});
+  if(!active())return;
+  label.className=result.upload_status==='connected'?'ok':'ng';
+  label.textContent=result.message_zh;
+ }catch(error){
+  if(active()){label.className='ng';label.textContent='未能完成测试，请检查本机工作台连接。'}
+ }finally{
+  if(button.isConnected)button.disabled=false;
+ }
+}
+async function testConn(){const key=$('#kiekey').value,epoch=viewEpoch,button=$('#kietest');button.disabled=true;try{const result=await request('/settings/test','POST',{kie_api_key:key,kie_base_url:$('#kbase').value});if(epoch!==viewEpoch||$('#kietest')!==button||$('#kiekey').value!==key||!S.cfgOpen&&S.view!=='settings')return;CONN.kie=result.key_status==='connected'?'ok':'bad';$('#kiest').textContent=result.message_zh;$('#kiest').className=result.key_status==='connected'?'ok':'ng'}finally{if(button?.isConnected)button.disabled=false}}
 async function testPlanning(){
   const data={planning_api_key:$('#plankey').value,planning_base_url:$('#planbase').value,planning_model:$('#planmodel').value};
   const button=$('#plantest');button.disabled=true;$('#planst').textContent='正在测试…';

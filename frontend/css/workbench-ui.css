@@ -453,3 +453,9 @@ select:focus-visible, textarea:focus-visible, [tabindex]:focus-visible { outline
 .receipt-hold { padding: 12px 16px; border-radius: 8px; background: #fff5e5; color: #844a08; line-height: 1.6; font-size: 13px; }
 .receipt-hold strong { margin-right: 12px; }
 .receipt-empty { padding-block: 22px; text-align: center; }
+
+.upload-test-control .input-action { align-items: center; flex-wrap: wrap; }
+.upload-test-control .field-help { flex: 1 1 180px; margin: 0; line-height: 1.55; }
+.upload-test-control [role=status]:empty { display: none; }
+.settings-field [role=status].ok { color: var(--success); }
+.settings-field [role=status].ng { color: var(--danger); }

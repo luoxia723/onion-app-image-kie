@@ -114,6 +114,9 @@ def image_server(tmp_path):
             records.append(self.path);body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             if self.path=='/api/file-base64-upload':
                 payloads.append(('upload',body))
+                if control.get('upload_errors'):
+                    code=control['upload_errors'].pop(0)
+                    return self.send({'code':code,'msg':'private test-image-only echoed body'})
                 url=base+'/reference-'+Path(body['fileName']).stem+'.png' if control['distinct_upload_urls'] else base+'/ref.png'
                 self.send({'code':200,'data':{'downloadUrl':url}})
             elif self.path=='/api/v1/jobs/createTask':
@@ -502,3 +505,22 @@ def test_shared_canvas_role_and_native_geometry_guards_reject_before_network(ima
         job['canvas_plan']['guide_size']=[30,11]
     with pytest.raises(UserError,match='共享母版'):executor.generate_image(job)
     assert records==[] and not render.task_state_path(Path(job['output'])).exists()
+
+
+@pytest.mark.transport
+@pytest.mark.parametrize('failure',[403,503])
+def test_learning_reference_upload_isolated_from_create(image_server,failure):
+    executor,job,records,_,control=image_server
+    control['upload_errors']=[failure]
+    if failure==403:
+        with pytest.raises(LearningExecutionError) as caught:
+            executor.generate_image(job,threading.Event())
+        assert caught.value.reason_code=='upload_forbidden' and not caught.value.query_required
+        assert '参考图 1' in caught.value.message and '403' in caught.value.message
+        assert 'private' not in caught.value.message
+        assert records==['/api/file-base64-upload']
+        assert not render.task_state_path(Path(job['output'])).exists()
+    else:
+        assert executor.generate_image(job,threading.Event())['provider_task_id']=='one-provider-task'
+        assert records.count('/api/file-base64-upload')==2
+        assert records.count('/api/v1/jobs/createTask')==1

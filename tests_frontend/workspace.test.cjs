@@ -187,3 +187,25 @@ test('固定自然画布规则在编辑器可见，退役流程只提供重新�
  context.fixture=readyActionRun();run('fixture.outputs[0].status="failed";fixture.outputs[0].background_repair_pending=true;fixture.outputs[0].recovery_action="retired_flow"');
  const html=run('viewProductionOutput(fixture,fixture.outputs[0],false,true)');assert(html.includes('按新规则重新配置'));assert(!html.includes('onclick="repairLearningOutputBackground'));
 });
+
+test('余额与上传测试独立，上传只在点击时执行，结果不覆盖新配置',async()=>{
+ let release;
+ const {context,calls,run}=setup(()=>new Promise(resolve=>release=resolve));
+ run('S.view="settings";S.settingsTab="image"');
+ const html=run('viewWorkspaceSettings()');
+ assert.match(html,/测试余额/);assert.match(html,/测试上传/);assert.match(html,/内置测试图/);
+ assert.equal(calls.length,0);
+ const fields={'#kiekey':{value:'test-local'},'#kup':{value:'https://upload.invalid'},'#uploadtest':{isConnected:true},'#uploadstatus':{}};
+ context.document.querySelector=selector=>fields[selector]||null;
+ const pending=run('testUpload()');
+ await run('testUpload()');
+ assert.equal(calls.length,1);
+ assert.equal(calls[0][0],'/settings/test-upload');
+ assert.deepEqual({...calls[0][2]},{kie_api_key:'test-local',kie_upload_base_url:'https://upload.invalid'});
+ fields['#kup'].value='https://other.invalid';
+ release({upload_status:'connected',message_zh:'旧连接成功'});await pending;
+ assert.notEqual(fields['#uploadstatus'].textContent,'旧连接成功');
+ assert.equal(fields['#uploadtest'].disabled,false);
+ const second=run('testUpload()');release({upload_status:'failed',message_zh:'上传被拒绝（HTTP 403）'});await second;
+ assert.match(fields['#uploadstatus'].textContent,/403/);
+});

@@ -680,7 +680,7 @@ class LearningRuntime:
         return result
 
     def _failure(self,row,exc):
-        if getattr(exc,'reason_code',None)=='rate_limited' and hasattr(self.engine,'note_rate_limit'):
+        if getattr(exc,'reason_code',None) in ('rate_limited','upload_limit') and hasattr(self.engine,'note_rate_limit'):
             self.engine.note_rate_limit()
         row.update(status='failed',error=exc.message if isinstance(exc,UserError) else '图片处理未完成，请重试',
                    query_required=bool(getattr(exc,'query_required',False)),

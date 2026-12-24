@@ -24,6 +24,36 @@ from .planning import ASSETS, BY_ID, bootstrap
 from .quality import verify_saved_package
 import render
 
+def check_reference_upload(settings,body):
+    """One explicit diagnostic, independent of credits, job creation and upload caches."""
+    edited_key=str(body.get('kie_api_key') or '').strip()
+    key=edited_key or settings.key
+    def failed(message):
+        return {'upload_status':'failed','message_zh':message}
+    if not key:return failed('请先填写 KIE Key。')
+    if len(key)>512 or any(ord(c)<33 or ord(c)>126 for c in key):return failed('KIE Key 格式不正确。')
+    try:
+        base=https_base(body.get('kie_upload_base_url') or settings.upload)
+        if not edited_key and base!=settings.upload.rstrip('/'):
+            return failed('上传地址已更改。请先核对地址并保存，或重新输入用于测试的 KIE Key。')
+        image=Image.new('RGB',(32,32),'white')
+        image.putpixel((0,0),tuple(uuid.uuid4().bytes[:3]))
+        payload=BytesIO()
+        image.save(payload,format='PNG')
+        routes=[]
+        render.upload_content(base,key,Path('upload-check.png'),payload.getvalue(),3,
+                              timeout=10,on_route=routes.append)
+        route=routes[-1] if routes else '按系统网络设置'
+        if len(set(routes))>1:route='自动切换线路，'+route
+        return {'upload_status':'connected','message_zh':f'测试图上传成功（{route}）。未提交生图。'}
+    except render.UploadError as exc:
+        return failed(str(exc)+'。未提交生图。')
+    except UserError as exc:
+        return failed(exc.message)
+    except (OSError,ValueError,TypeError):
+        return failed('无法测试上传，请检查图片上传接口。')
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version='OnionLocal/1.0'
     def log_message(self,*args): pass
@@ -211,6 +241,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 settings.connection='failed'
                 return self.json({'key_status':'failed','message_zh':'连接失败，请检查 Key 和接口地址'})
+        if path=='/api/settings/test-upload' and method=='POST':
+            return self.json(check_reference_upload(settings,body))
         if path=='/api/settings/test-planning' and method=='POST':
             try:
                 result=ApiScenePlanner(settings,timeout=30).test_connection(body)

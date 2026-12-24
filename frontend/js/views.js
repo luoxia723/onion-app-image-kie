@@ -72,7 +72,12 @@ function kieRecoveryAction(row){
  return row.submission_unverified?'reconcile':row.query_required?'resume':null;
 }
 function needsKieReceiptReview(row){return ['blocked','reconcile'].includes(kieRecoveryAction(row))}
+function uploadFailed(row){
+ return row?.state==='failed'&&!kieRecoveryAction(row)&&(row.reason_code?.startsWith('upload_')||row.msg?.startsWith('参考图上传失败'));
+}
 function kieRecoveryStatus(row){
+ if(uploadFailed(row))return '参考图上传失败';
+ if(row.state==='generating'&&row.stage==='upload_retry')return '正在重试参考图上传';
  if(row.state==='queued'&&row.stage==='receipt_lookup')return '正在自动查询';
  if(row.provider_query_retry||row.state==='queued'&&row.stage==='query_retry')return '后台继续查询原任务';
  return ({reconcile:'未收到生图回执',blocked:'KIE 回执待核对',resume:'待恢复查询',export:'待本机处理',retry:'可重试'})[kieRecoveryAction(row)]||'';
@@ -417,6 +422,12 @@ function imageRetry(r,s){
 function refsOf(r,s){return(s.reference_images||[]).map((x,i)=>({k:i,name:(x.label||'参考图'+(i+1))+' · '+x.name+(x.retired?' · 历史参考已停用':''),src:x.thumbnail_url,bad:x.upload_status==='failed'}))}
 function viewPv(){return viewProductionOrdinaryPreview()}
 
+function uploadTestControl(){
+ return `<div class="upload-test-control"><div class="input-action">
+  <button type="button" id="uploadtest" onclick="testUpload()">测试上传</button>
+  <span class="field-help">仅上传一张 32 × 32 的内置测试图，不会提交生图。</span>
+ </div><span id="uploadstatus" role="status"></span></div>`;
+}
 function viewCfg(){return`<div class="mask" id="m-settings" onclick="if(event.target===this)closeCfg()"><div class="dlg" role="dialog" aria-modal="true" aria-label="设置" id="cfgdlg"><button class="x" onclick="closeCfg()" aria-label="关闭">×</button><h2>设置</h2>
  <section data-grp="planning"><h5 style="margin-top:0">画面规划</h5>
  <div class="field"><label for="planmodel">语言模型</label><input id="planmodel" maxlength="128" value="${esc(CFG.planningModel||'')}" autocomplete="off"></div>
@@ -425,9 +436,10 @@ function viewCfg(){return`<div class="mask" id="m-settings" onclick="if(event.ta
  </section>
  <section data-grp="img"><h5>图片生成</h5>
  <div class="field"><label for="cfgimagemodel">默认模型</label><select id="cfgimagemodel">${imageModelOptions(CFG.imageModel)}</select></div>
- <div class="field"><label for="kiekey">KIE Key</label><div><div class="row"><input type="password" id="kiekey" autocomplete="off" placeholder="${CFG.kie?'已配置，留空保留':''}" value="" oninput="imageKeyEntered()"><button style="flex:none" id="kietest" onclick="testConn()">测试连接</button></div><div id="kiest">${connTx("kie")}</div></div></div>
+ <div class="field"><label for="kiekey">KIE Key</label><div><div class="row"><input type="password" id="kiekey" autocomplete="off" placeholder="${CFG.kie?'已配置，留空保留':''}" value="" oninput="imageKeyEntered()"><button style="flex:none" id="kietest" onclick="testConn()">测试余额</button></div><div id="kiest">${connTx("kie")}</div></div></div>
+ <div class="field"><span>参考图上传</span>${uploadTestControl()}</div>
  <div class="field"><label for="cfgimagemode">图片输出</label><select id="cfgimagemode" onchange="document.getElementById('simulation-warning').hidden=this.value!=='simulation'"><option value="real" ${!CFG.simulation?'selected':''}>真实生图</option><option value="simulation" ${CFG.simulation?'selected':''}>模拟预览</option></select></div><p class="simulation-warning" id="simulation-warning" ${CFG.simulation?'':'hidden'}>模拟仅影响图片输出，画面规划仍会消耗 API 额度。</p>
- <details id="adv"><summary>高级</summary><div class="field"><label for="kbase">KIE_BASE_URL</label><input id="kbase" value="${esc(CFG.base)}"></div><div class="field"><label for="kup" style="font-size:12px">KIE_UPLOAD_BASE_URL</label><input id="kup" value="${esc(CFG.up)}"></div></details></section>
+ <details id="adv"><summary>高级</summary><div class="field"><label for="kbase">KIE_BASE_URL</label><input id="kbase" value="${esc(CFG.base)}"></div><div class="field"><label for="kup" style="font-size:12px">KIE_UPLOAD_BASE_URL</label><input id="kup" value="${esc(CFG.up)}" oninput="clearUploadStatus()"></div></details></section>
 <section><h5>数据维护</h5><button onclick="openMaintenance()">备份、恢复与清理旧版本</button></section><section data-grp="gen"><h5>通用</h5><div class="field"><span class="lab">候选与暂存占用</span><div class="stor" id="stor">${storHtml()}</div></div>
  <div class="field"><label for="cfgpath">保存位置</label><div class="row"><input id="cfgpath" value="${esc(CFG.path)}"><button style="flex:none" onclick="chooseFolder()">选择…</button></div></div></section>
  <div class="foot"><button onclick="closeCfg()">取消</button><button class="primary" id="cfgsave" onclick="saveCfg()">保存设置</button></div></div></div>`}

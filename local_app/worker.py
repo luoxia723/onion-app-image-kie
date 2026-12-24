@@ -84,6 +84,12 @@ def main():
         except render.KieError:
             render.atomic_write_json(result_file,{'ok':False,'reason':'receipt_corrupt'})
             return 1
+        if (isinstance(exc,render.UploadError) and not state.get('task_id')
+                and not render.submission_unverified(state)):
+            # Only the controlled classification crosses the process boundary.
+            render.atomic_write_json(result_file,{'ok':False,'reason':exc.reason_code,
+                'failed_references':failed_references,'upload_detail':str(exc),'state':state})
+            return 1
         unknown=(bool(state.get('task_id')) and state.get('status')!='fail' and not isinstance(exc,render.GenerationTimeout)) or state.get('status') in ('submitting','submit_uncertain') or (isinstance(exc,render.KieError) and getattr(exc,'uncertain_submit',False))
         code=render.definite_rejection_code(exc)
         rate_limited=code==429 and not state.get('task_id') and not getattr(exc,'uncertain_submit',False)

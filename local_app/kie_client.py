@@ -58,7 +58,12 @@ def _generate(job,key,failed_references,progress):
     if slot.get('natural_canvas_plan'):
         from .natural_canvas import aspect_ratio
         ratio=aspect_ratio(slot['natural_canvas_plan'])
-    fingerprint=render.request_fingerprint(model,slot['prompt'],paths,ratio,render.RESOLUTION)
+    try:
+        fingerprint=render.request_fingerprint(model,slot['prompt'],paths,ratio,render.RESOLUTION)
+    except OSError as exc:
+        if job.get('query_only'):raise
+        failed_references.extend(i for i,path in enumerate(paths) if str(path)==exc.filename)
+        raise render.UploadError('upload_file') from None
     state_path=render.task_state_path(output)
     service=job.get('receipt_service','')
     if job.get('query_only') and service:
@@ -73,18 +78,27 @@ def _generate(job,key,failed_references,progress):
     args=SimpleNamespace(image_model=model,retries=3,poll_timeout=timeout,receipt_service=service)
     cache_path=Path(job['upload_cache']);guard=cache_path.with_suffix('.guard')
     def read_cache():
-        try:return json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else {}
+        try:
+            value=json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else {}
+            return value if isinstance(value,dict) else {}
         except (OSError,ValueError):return {}
     def upload(upload_base,api_key,images,retries,cache=None):
+        def check_stop():
+            if Path(job['stop_marker']).exists():raise RuntimeError('onion_stopped')
         progress('uploading');urls=[]
+        scope=render.upload_cache_scope(upload_base,api_key)
         for path in images:
-            digest=render.sha256_file(path)
+            check_stop()
+            digest=scope+'-'+render.sha256_file(path)
             with file_lock(cache_path.parent/'reference-locks'/(digest+'.guard')):
                 with file_lock(guard):saved=read_cache().get(digest)
-                if saved and time.time()-saved['at']<20*3600:urls.append(saved['url']);continue
-                fresh={}
-                try:url=render.upload_references(upload_base,api_key,[path],retries,cache=fresh)[0]
-                except Exception:
+                if (isinstance(saved,dict) and type(saved.get('at')) in (int,float)
+                        and 0<=time.time()-saved['at']<20*3600 and render.valid_upload_url(saved.get('url'))):
+                    urls.append(saved['url']);continue
+                try:
+                    url=render.upload_references(upload_base,api_key,[path],retries,cache={},
+                        before_send=check_stop,on_retry=lambda:progress('upload_retry'))[0]
+                except render.UploadError:
                     failed_references.extend(i for i,p in enumerate(paths) if p==path);raise
                 with file_lock(guard):
                     saved=read_cache();saved[digest]={'url':url,'at':time.time()};render.atomic_write_json(cache_path,saved)

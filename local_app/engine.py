@@ -168,7 +168,7 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
                     if action is None and not state_path.exists() and not s.get('provider_task_ids') and not output.exists():
                         try:progress=render.load_task_state(output.with_suffix('.progress.json'))
                         except render.KieError:progress={}
-                        if progress.get('stage') in ('uploading','awaiting_submit'):
+                        if progress.get('stage') in ('uploading','upload_retry','awaiting_submit'):
                             # The worker records a submission journal before sending any POST.
                             s.update(state='queued',stage=progress['stage'],resume=False);continue
                     if r['simulation'] or s.get('production_mode')=='local_resize' or action=='resume':
@@ -862,12 +862,20 @@ class Engine(StateMixin, SchedulerMixin, WorkbenchMixin, DeliveryMixin, Maintena
                 code=result.get('reason','no_image')
                 messages={'prompt_rejected':'提示词未通过校验，请修改后重新生成','unknown':'状态不明，请恢复查询','timeout':'生成超时，请恢复查询','no_image':'未返回图片，请检查连接后重试','disk_full':'磁盘空间不足，请释放空间后恢复查询','busy':'已有执行器正在处理','download_failed':'图片已生成但下载未完成，请恢复查询'}
                 messages.update(authentication_failed='生图接口拒绝访问，请检查 Key 和权限。',insufficient_credits='生图账户积分不足，请检查账户。',request_rejected='生图接口拒绝了请求，请检查模型和素材设置。')
+                failed_refs=result.get('failed_references') or []
+                message=messages.get(code,messages['no_image'])
+                if code.startswith('upload_') and result.get('upload_detail'):
+                    label=f'参考图 {failed_refs[0]+1} ' if failed_refs else '参考图'
+                    message=label+result['upload_detail']+'。未提交生图。'
+                    if code=='upload_limit':self.note_rate_limit()
+                elif failed_refs:
+                    message='参考图上传失败，请检查连接后重试'
                 with self.lock:
                     resumable=code in ('timeout','unknown','download_failed') and state.get('task_id') and state.get('status')!='fail'
                     if resumable and self.defer_image(r,s,'query_attempts',QUERY_RETRY_DELAYS,'query_retry','后台将继续查询原生图任务。'):
                         s.update(resume=True,reason_code=None)
                     else:
-                        s.update(state='failed',reason_code=code,msg='参考图上传失败，请检查连接后重试' if result.get('failed_references') else messages.get(code,messages['no_image']),up={str(i):'failed' for i in result.get('failed_references',[])})
+                        s.update(state='failed',reason_code=code,msg=message,up={str(i):'failed' for i in failed_refs})
             else:
                 if Path(result['source']).resolve()!=out.resolve():raise UserError('供应商返回的本机原图路径不一致')
                 source_sha=digest(out)
