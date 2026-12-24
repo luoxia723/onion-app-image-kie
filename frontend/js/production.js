@@ -4,6 +4,7 @@ function productionStage(run){
  const choices=productionStages(run).map(([key])=>key);
  if(S.learningStageRun===run.id&&choices.includes(S.learningStage))return S.learningStage;
  if(isSharedCanvasRun(run)&&run.suite?.status==='not_started')return 'plan';
+ if(run.status==='waiting_for_confirmation'&&!isSharedCanvasRun(run))return 'baseline';
  if(run.status==='completed')return 'results';
  if(run.suite?.status&&run.suite.status!=='not_started')return 'progress';
  return isSharedCanvasRun(run)?'plan':'baseline';
@@ -25,10 +26,19 @@ function viewProductionStart(){
 }
 async function confirmAndExpandLearningRun(){
  if(LEARNING_RUNS.confirmingSuite||LEARNING_RUNS.actionBusy)return;
- const run=LEARNING_RUNS.current;if(!run||isSharedCanvasRun(run)||learningRunBusy(run))return;
+ const run=LEARNING_RUNS.current,epoch=viewEpoch;
+ if(!run||isSharedCanvasRun(run)||learningRunBusy(run)||learningBaselineApproved(run))return;
+ const base=run.baseline;
+ if(!base||base.status!=='done'||(S.learningBaselineVersion??base.version)!==base.version)return;
  LEARNING_RUNS.confirmingSuite=true;
- try{await learningRunAction('confirm');if(LEARNING_RUNS.current?.id===run.id&&learningBaselineApproved(LEARNING_RUNS.current)&&!learningRunBusy())await learningRunAction('expand')}
- finally{LEARNING_RUNS.confirmingSuite=false}
+ try{
+  await learningRunAction('confirm');
+  const next=LEARNING_RUNS.current;
+  if(epoch!==viewEpoch||next?.id!==run.id||next.baseline.version!==base.version||next.baseline.sha256!==base.sha256||
+     (S.learningBaselineVersion??base.version)!==base.version||!learningBaselineApproved(next)||learningRunBusy(next))return;
+  if(productionSuiteReady(next)){setLearningStage('results');return}
+  await learningRunAction('expand');
+ }finally{LEARNING_RUNS.confirmingSuite=false}
 }
 function productionSuiteReady(run){return run.suite?.status==='completed'&&run.suite.baseline_version===run.baseline?.version&&learningRunOutputsReady(run)}
 function productionExpandButton(run,busy,id='learning-run-expand'){
@@ -40,9 +50,50 @@ function productionExpandButton(run,busy,id='learning-run-expand'){
   :isSharedCanvasRun(run)?'生成共用母版':'扩展整套';
  return `<button class="primary" id="${id}" ${busy||!learningBaselineApproved(run)||complete||needsReview?'disabled':''} onclick="learningRunAction('expand')">${label}</button>`;
 }
+function viewBaselineSelection(run,selected,busy,detail=false){
+ const issue=learningBaselineSelectionIssue(run,selected),current=run.baseline.version;
+ const blocked=busy||!!issue;
+ return `<div class="baseline-selection">
+  <p class="field-help">正在查看第 ${selected.version} 版，当前使用第 ${current} 版。</p>
+  ${issue?`<p class="inline-warning" role="status">${esc(issue)}</p>`:'<p class="field-help">切换后保留其他版本和已有成品，不重新生图。确认后才会扩展整套。</p>'}
+  <button type="button" class="primary" ${blocked?'disabled':''} onclick="selectLearningBaseline(${selected.version})">使用所选版本</button>
+  ${detail?'':`<button type="button" ${LEARNING_RUNS.actionBusy?'disabled':''} onclick="setLearningBaselineVersion(${current})">返回当前版本</button>`}
+ </div>`;
+}
 function viewProductionBaseline(run,busy){
- const baseline=run.baseline||{},versions=learningVersions(baseline,run.baseline_versions),selectedVersion=S.learningBaselineVersion??baseline.version,selected=versions.find(v=>v.version===selectedVersion)||baseline,approved=learningBaselineApproved(run),current=selectedVersion===baseline.version;
- return `<div class="learning-baseline-layout"><section class="card learning-baseline-preview"><div class="section-heading"><h2>${run.concept?'上传的概念图':'基准图'}</h2><div class="row">${versions.length?`<select aria-label="基准图版本" onchange="setLearningBaselineVersion(this.value)">${versions.map(v=>`<option value="${v.version}" ${v.version===selectedVersion?'selected':''}>第${v.version}版${v.version===baseline.version?' · 当前':''}</option>`).join('')}</select>`:''}<span class="aspect-tag">${esc(baseline.aspect_ratio||'16:9')}</span></div></div><div class="learning-baseline-stage">${selected.image_url?learningImageButton(selected,'基准图第'+selected.version+'版','baseline','baseline'):`<div class="learning-run-placeholder" role="status"><b>${kieRecoveryStatus(baseline)||(['generating','queued'].includes(baseline.status)?'正在制作基准图…':baseline.status==='failed'?'基准图需要处理':'基准图尚未生成')}</b><span>生成后先查看这张图，确认之前不会扩展整套。</span></div>`}</div>${baseline.error?`<p class="inline-error" role="alert">${esc(baseline.error)}</p>`:''}${run.outputs?.some(o=>o.image_url&&o.baseline_version!==baseline.version)?'<p class="inline-warning">已有成品来自之前的基准版本，继续保留；再次确认并扩套后才会制作新一套。</p>':''}${viewLearningActualPrompt(run,selected,'baseline','baseline')}<details class="baseline-source-details"><summary>基准图来源与制作方式</summary>${viewLearningBaselineSource(run)||'<p class="field-help">本批次生成并保存的视觉依据。</p>'}<button id="learning-run-from-baseline" ${run.mode!=='real'||busy||!approved||!current?'disabled':''} onclick="makeLearningRunFromBaseline()">沿用基准图按新规则制作</button>${run.mode==='real'&&typeof openMasterCanvasFromLearningBaseline==='function'?`<button ${busy||!approved||!current?'disabled':''} onclick="openMasterCanvasFromLearningBaseline()">制作多尺寸母版</button>`:''}</details></section><section class="card learning-baseline-summary"><h2>确认本套视觉</h2><dl><div><dt>推广文案</dt><dd>${esc(run.params?.t1||'—')}</dd></div><div><dt>CTA</dt><dd>${esc(run.params?.cta||'无')}</dd></div><div><dt>输出</dt><dd>${run.params?.pids?.length||0}个版位 / ${run.outputs?.length||run.counts?.output_count||0}张PNG</dd></div></dl><p class="field-help">${approved?'基准图当前版本已确认，后续版位沿用同一套视觉。':'这张图确定整套角色、画风和场景，确认后才会制作其他版位。'}</p>${!current?'<p class="inline-error">正在查看历史基准图，切回当前版本后才能确认。</p>':''}<button class="primary" id="learning-run-confirm" ${busy||approved||!current||baseline.status!=='done'||!baseline.image_url?'disabled':''} ${approved||needsKieReceiptReview(baseline)?'hidden':''} onclick="confirmAndExpandLearningRun()">确认此图并扩展整套</button><div ${approved?'':'hidden'}>${productionExpandButton(run,busy)}</div>${current&&needsKieReceiptReview(baseline)?viewLearningKieRecovery(run,'baseline',baseline,busy):''}<button id="learning-run-baseline" ${run.concept||needsKieReceiptReview(baseline)?'hidden':''} ${busy?'disabled':''} onclick="learningRunAction('baseline')">${kieRecoveryAction(baseline)==='resume'?'恢复基准图查询':baseline.version?'重新生成基准图':'生成基准图'}</button><p class="field-help">旧版本保留。${run.mode==='simulation'?'本批为演练图片，不调用模型。':''}</p></section></div>`;
+ const baseline=run.baseline||{},versions=learningVersions(baseline,run.baseline_versions);
+ const selected=versions.find(v=>v.version===S.learningBaselineVersion)||baseline;
+ const approved=learningBaselineApproved(run),current=selected.version===baseline.version;
+ const title=run.concept?'上传的概念图':'基准图';
+ const preview=selected.image_url?learningImageButton(selected,'基准图第'+selected.version+'版','baseline','baseline'):
+  `<div class="learning-run-placeholder" role="status"><b>${current?(kieRecoveryStatus(baseline)||(['generating','queued'].includes(baseline.status)?'正在制作基准图…':baseline.status==='failed'?'基准图需要处理':'基准图尚未生成')):'这一版没有可用图片'}</b><span>生成后先查看这张图，确认之前不会扩展整套。</span></div>`;
+ const confirmText=productionSuiteReady(run)?'确认此图并查看已有成品':'确认此图并扩展整套';
+ const currentActions=`<p class="field-help">${approved?'基准图当前版本已确认，后续版位沿用同一套视觉。':'这张图确定整套角色、画风和场景，确认后才会制作其他版位。'}</p>
+  <button class="primary" id="learning-run-confirm" ${busy||approved||baseline.status!=='done'||!baseline.image_url?'disabled':''} ${approved||needsKieReceiptReview(baseline)?'hidden':''} onclick="confirmAndExpandLearningRun()">${confirmText}</button>
+  <div ${approved?'':'hidden'}>${productionExpandButton(run,busy)}</div>
+  ${needsKieReceiptReview(baseline)?viewLearningKieRecovery(run,'baseline',baseline,busy):''}
+  <button id="learning-run-baseline" ${run.concept||needsKieReceiptReview(baseline)?'hidden':''} ${busy?'disabled':''} onclick="learningRunAction('baseline')">${kieRecoveryAction(baseline)==='resume'?'恢复基准图查询':baseline.version?'重新生成基准图':'生成基准图'}</button>
+  <p class="field-help">旧版本保留。${run.mode==='simulation'?'本批为演练图片，不调用模型。':''}</p>`;
+ return `<div class="learning-baseline-layout">
+  <section class="card learning-baseline-preview">
+   <div class="section-heading"><h2>${title}</h2><div class="row">
+    ${versions.length?`<select aria-label="基准图版本" ${LEARNING_RUNS.actionBusy?'disabled':''} onchange="setLearningBaselineVersion(this.value)">${versions.map(v=>`<option value="${v.version}" ${v.version===selected.version?'selected':''}>第${v.version}版${v.version===baseline.version?' · 当前':''}</option>`).join('')}</select>`:''}
+    <span class="aspect-tag">${esc(baseline.aspect_ratio||'16:9')}</span>
+   </div></div>
+   <div class="learning-baseline-stage">${preview}</div>
+   ${selected.error?`<p class="inline-error" role="alert">${esc(selected.error)}</p>`:''}
+   ${current&&run.outputs?.some(o=>o.image_url&&o.baseline_version!==baseline.version)?'<p class="inline-warning">已有成品来自之前的基准版本，继续保留；再次确认并扩套后才会制作新一套。</p>':''}
+   ${viewLearningActualPrompt(run,selected,'baseline','baseline')}
+   ${current?`<details class="baseline-source-details"><summary>基准图来源与制作方式</summary>
+    ${viewLearningBaselineSource(run)||'<p class="field-help">本批次生成并保存的视觉依据。</p>'}
+    <button id="learning-run-from-baseline" ${run.mode!=='real'||busy||!approved?'disabled':''} onclick="makeLearningRunFromBaseline()">沿用基准图按新规则制作</button>
+    ${run.mode==='real'&&typeof openMasterCanvasFromLearningBaseline==='function'?`<button ${busy||!approved?'disabled':''} onclick="openMasterCanvasFromLearningBaseline()">制作多尺寸母版</button>`:''}
+   </details>`:''}
+  </section>
+  <section class="card learning-baseline-summary"><h2>确认本套视觉</h2>
+   <dl><div><dt>推广文案</dt><dd>${esc(run.params?.t1||'—')}</dd></div><div><dt>CTA</dt><dd>${esc(run.params?.cta||'无')}</dd></div><div><dt>输出</dt><dd>${run.params?.pids?.length||0}个版位 / ${run.outputs?.length||run.counts?.output_count||0}张PNG</dd></div></dl>
+   ${current?currentActions:viewBaselineSelection(run,selected,busy)}
+  </section></div>`;
 }
 function productionMasterType(master){return ({pure:'纯画面',visual_only:'纯画面',copy:'正文，无CTA',copy_cta:'正文＋CTA'})[master.content_mode]||master.group_id||'母版'}
 function toggleProductionMaster(id){S.learningExpandedMaster=S.learningExpandedMaster===id?null:id;render()}
@@ -128,9 +179,10 @@ function viewProductionDetailActions(run,output,busy,current){
 function viewProductionImageActions(run,kind,current,selected){
  const busy=learningRunBusy(run)||LEARNING_RUNS.actionBusy,isCurrent=selected.version===current.version;
  if(kind==='output')return viewProductionDetailActions(run,current,busy,isCurrent);
+ if(kind==='baseline'&&!isCurrent&&!isSharedCanvasRun(run)&&!run.concept)return viewBaselineSelection(run,selected,busy,true);
  if(needsKieReceiptReview(current))return isCurrent?viewLearningKieRecovery(run,kind,current,busy,'detail'):'';
  if(kind==='master'&&isSharedCanvasRun(run)&&current.status!=='visual_hold')return viewSharedMasterRetry(run,current,!isCurrent);
- if(kind==='baseline'&&!isSharedCanvasRun(run)&&!run.concept)return `<div class="learning-detail-actions"><button ${busy||!isCurrent?'disabled':''} onclick="learningRunAction('baseline')">${kieRecoveryAction(current)==='resume'?'恢复基准图查询':'重新生成基准图'}</button></div><p class="field-help">${isCurrent?'新基准图需要重新确认，已有成品保留。':'历史版本只读，切回当前版本后操作。'}</p>`;
+ if(kind==='baseline'&&!isSharedCanvasRun(run)&&!run.concept)return `<div class="learning-detail-actions"><button ${busy?'disabled':''} onclick="learningRunAction('baseline')">${kieRecoveryAction(current)==='resume'?'恢复基准图查询':'重新生成基准图'}</button></div><p class="field-help">新基准图需要重新确认，已有成品保留。</p>`;
  return '';
 }
 function viewProductionMasterActions(run,master,busy){

@@ -73,6 +73,41 @@ async function startLearningRun(){
  }catch(error){LEARNING_RUNS.error=error.message;report(error)}
  finally{LEARNING_RUNS.actionBusy=false;S.submitting=false;render()}
 }
+function learningBaselineSelectionIssue(run,selected){
+ if(isSharedCanvasRun(run)||run.concept)return '本批次使用固定来源图，不能切换基准图。';
+ if(run.baseline_selection_blocked)return run.baseline_selection_blocked;
+ if(learningRunBusy(run))return '请等待当前操作结束后再切换基准图。';
+ if([run.baseline,...(run.masters||[]),...(run.outputs||[])].some(row=>row?.query_required||row?.background_repair_pending||needsKieReceiptReview(row)))
+  return '请先恢复未完成的图片或背景任务，再切换基准图。';
+ if(selected?.status!=='done'||!selected.image_url||!selected.sha256||selected.query_required)return '请选择一张已经生成完成的基准图。';
+ return '';
+}
+async function selectLearningBaseline(version){
+ const run=LEARNING_RUNS.current,epoch=viewEpoch;
+ if(!run||LEARNING_RUNS.actionBusy||LEARNING_RUNS.confirmingSuite||S.navigationPending||S.view!=='learning-run')return;
+ const viewed=S.learningImagePreview?.kind==='baseline'?S.learningImagePreview.version:S.learningBaselineVersion;
+ if(version!==viewed||version===run.baseline.version)return;
+ const selected=run.baseline_versions?.find(row=>row.version===version);
+ const issue=learningBaselineSelectionIssue(run,selected);
+ if(issue)return toast(issue);
+ const data={baseline_version:version,expected_version:run.baseline.version,expected_revision:run.revision,sha256:selected.sha256};
+ LEARNING_RUNS.actionBusy=true;LEARNING_RUNS.error='';render();
+ try{
+  const next=await request(learningRunPath(run.id,'/select-baseline'),'POST',data);
+  if(epoch!==viewEpoch||S.view!=='learning-run'||S.learningRunId!==run.id)return;
+  if(next.id!==run.id||next.mode!==run.mode||next.baseline?.version!==version||next.baseline.sha256!==selected.sha256||
+     next.revision<LEARNING_RUNS.current.revision)throw new Error('基准图已变化，请刷新后核对当前版本。');
+  installLearningRun(next);
+  S.learningBaselineVersion=null;S.learningImagePreview=null;
+  productionSelectStage(next,'baseline');
+  toast('第 '+version+' 版已设为当前基准图，未重新生图。');
+ }catch(error){
+  if(epoch===viewEpoch){LEARNING_RUNS.error=error.message;report(error)}
+ }finally{
+  LEARNING_RUNS.actionBusy=false;
+  if(epoch===viewEpoch)render();
+ }
+}
 async function makeLearningRunFromBaseline(){
  const run=LEARNING_RUNS.current;if(!run||isSharedCanvasRun(run)||LEARNING_RUNS.actionBusy||learningRunBusy(run))return;
  if(run.mode!=='real')return toast('请选择正式制作的基准图');
@@ -100,6 +135,7 @@ async function learningRunAction(action,outputId=null){
  const baseline=run.baseline||{},selected=S.learningBaselineVersion??baseline.version;
  const approved=learningBaselineApproved(run);
  if(action==='confirm'&&(baseline.status!=='done'||selected!==baseline.version))return toast('请先查看当前已完成的基准图');
+ if(action==='expand'&&!isSharedCanvasRun(run)&&selected!==baseline.version)return toast('请先使用所选版本，或返回当前版本。');
  if(action==='expand'&&!approved)return toast('请先确认当前基准图');
  if(action==='expand'&&run.suite?.status==='completed'&&run.suite.baseline_version===baseline.version&&learningRunOutputsReady(run))return toast('这一版基准图的整套已经完成，可单独重出某张图片');
  const output=outputId&&(run.outputs||[]).find(x=>x.id===outputId);
@@ -114,6 +150,7 @@ async function learningRunAction(action,outputId=null){
  const version=action==='regenerate'?output.version:baseline.version;
  const scope=run.id+':'+action+':'+(outputId||'')+':'+version;
  const body=action==='confirm'?{baseline_version:baseline.version}:{idempotency_key:LEARNING_RUNS.actionKeys[scope]||(LEARNING_RUNS.actionKeys[scope]=crypto.randomUUID())};
+ if(action==='expand'&&!isSharedCanvasRun(run))body.expected_baseline_version=baseline.version;
  if(action==='regenerate')body.expected_version=output.version;
  if((action==='baseline'&&baseline.query_required)||(action==='regenerate'&&output.query_required))body.resume=true;
  LEARNING_RUNS.actionBusy=true;LEARNING_RUNS.error='';render();const epoch=viewEpoch;let focusResults=false;
@@ -390,7 +427,7 @@ function viewLearningImageDetails(run){
   <div class="preview-image-facts">${selected?.width&&selected?.height?`<span>${selected.width}×${selected.height}</span>`:''}${selected?.image_url?`<a href="${esc(imageUrl)}" download>下载这张图片</a>`:''}</div>
  </div>`;
 
- return `<div class="mask learning-image-modal review-mask" role="dialog" aria-modal="true" aria-label="学习机图片详情" onclick="if(event.target===this)closeLearningImage()"><div class="learning-image-dialog"><div class="learning-image-detail-header"><h3>${esc(title)}</h3><button class="x" id="learning-image-close" aria-label="关闭图片详情" onclick="closeLearningImage()">×</button></div><div class="learning-image-detail-layout">${stage}<section class="learning-image-info" aria-label="图片版本与实际提示词">${versions.length?`<label class="learning-detail-version">图片版本<select id="learning-image-version" onchange="setLearningImageDetailVersion(this.value)">${versions.map(row=>`<option value="${row.version}" ${row.version===preview.version?'selected':''}>第${row.version}版${row.version===current.version?' · 当前':''}</option>`).join('')}</select></label>`:''}${selected&&preview.kind==='output'&&selected.version===current.version?viewLearningDeliveryReview(run,selected,true,'learning-detail-review'):''}${selected?.baseline_version?`<p class="field-help">${isSharedCanvasRun(run)?'来源快照记录：第':'来源：基准图第'}${selected.baseline_version}版</p>`:''}${selected?viewProductionVisual(preview.kind,selected,learningRunBusy(run)||LEARNING_RUNS.actionBusy,selected.version===current.version):''}${selected?viewProductionImageActions(run,preview.kind,current,selected):''}${selected?viewLearningActualPrompt(run,selected,preview.kind,preview.id,true,'detail'):isSharedCanvasRun(run)?'<p class="field-help">这是冻结的来源图快照，未重新生图；原历史提示词请在来源任务中查看。</p>':'<p class="field-help">这张图片未保存可查看的提示词记录。</p>'}${selected&&preview.kind==='output'&&run.mode==='real'&&typeof openMasterCanvasFromLearningOutput==='function'&&!(isSharedCanvasRun(run)&&run.target_kind==='ordinary')?`<button id="master-canvas-learning-output" ${learningRunBusy(run)||selected.version!==current.version||selected.status!=='done'?'disabled':''} onclick="openMasterCanvasFromLearningOutput(${learningRunJs(preview.id)},${selected.version})">制作多尺寸母版</button>`:''}</section></div></div></div>`;
+ return `<div class="mask learning-image-modal review-mask" role="dialog" aria-modal="true" aria-label="学习机图片详情" onclick="if(event.target===this)closeLearningImage()"><div class="learning-image-dialog"><div class="learning-image-detail-header"><h3>${esc(title)}</h3><button class="x" id="learning-image-close" aria-label="关闭图片详情" onclick="closeLearningImage()">×</button></div><div class="learning-image-detail-layout">${stage}<section class="learning-image-info" aria-label="图片版本与实际提示词">${versions.length?`<label class="learning-detail-version">图片版本<select id="learning-image-version" ${LEARNING_RUNS.actionBusy?'disabled':''} onchange="setLearningImageDetailVersion(this.value)">${versions.map(row=>`<option value="${row.version}" ${row.version===preview.version?'selected':''}>第${row.version}版${row.version===current.version?' · 当前':''}</option>`).join('')}</select></label>`:''}${selected&&preview.kind==='output'&&selected.version===current.version?viewLearningDeliveryReview(run,selected,true,'learning-detail-review'):''}${selected?.baseline_version?`<p class="field-help">${isSharedCanvasRun(run)?'来源快照记录：第':'来源：基准图第'}${selected.baseline_version}版</p>`:''}${selected?viewProductionVisual(preview.kind,selected,learningRunBusy(run)||LEARNING_RUNS.actionBusy,selected.version===current.version):''}${selected?viewProductionImageActions(run,preview.kind,current,selected):''}${selected?viewLearningActualPrompt(run,selected,preview.kind,preview.id,true,'detail'):isSharedCanvasRun(run)?'<p class="field-help">这是冻结的来源图快照，未重新生图；原历史提示词请在来源任务中查看。</p>':'<p class="field-help">这张图片未保存可查看的提示词记录。</p>'}${selected&&preview.kind==='output'&&run.mode==='real'&&typeof openMasterCanvasFromLearningOutput==='function'&&!(isSharedCanvasRun(run)&&run.target_kind==='ordinary')?`<button id="master-canvas-learning-output" ${learningRunBusy(run)||selected.version!==current.version||selected.status!=='done'?'disabled':''} onclick="openMasterCanvasFromLearningOutput(${learningRunJs(preview.id)},${selected.version})">制作多尺寸母版</button>`:''}</section></div></div></div>`;
 }
 function viewLearningBaselineSource(run){
  const source=run.baseline_source;if(run.baseline?.inherited!==true||typeof source?.run_id!=='string'||!source.run_id)return '';

@@ -687,3 +687,81 @@ def test_learning_releases_fast_background_outputs_while_unrelated_background_is
     assert run['status']=='completed'
     assert run['counts']['completed_outputs']==45
     assert sum(j['kind']=='background_expansion' for j in executor.jobs)==10
+
+
+def test_select_baseline_preserves_versions_and_reuses_approved_outputs_only_after_confirmation(runtime):
+    service,executor,_=runtime
+    first=baseline(service,['learning-ruishi-rect-580x320'])
+    rid=first['id']
+    service.confirm_baseline(rid,1)
+    service.expand_suite(rid,'complete-from-version-one')
+    done=settled(service,rid)
+    stored=service.package(rid,reviewed_versions={o['id']:o['version'] for o in done['outputs']})
+    package_bytes=service.package_file(rid,stored['id']).read_bytes()
+    service.generate_baseline(rid,'new-baseline-for-selection')
+    latest=settled(service,rid)
+    calls=(executor.scenes,len(executor.jobs))
+    def choose():
+        return service.select_baseline(rid,1,expected_version=2,expected_revision=latest['revision'],
+                                       sha256=first['baseline']['sha256'])
+    selected=choose()
+    assert selected['baseline']==first['baseline']
+    assert selected['baseline_versions']==[latest['baseline']]
+    assert selected['status']=='waiting_for_confirmation' and selected['approval'] is None
+    assert selected['outputs']==done['outputs'] and selected['packages']==latest['packages']
+    assert choose()['revision']==selected['revision']
+    with pytest.raises(UserError):service.expand_suite(rid,'must-not-expand-before-approval')
+    with pytest.raises(UserError):service.confirm_baseline(rid,2)
+    confirmed=service.confirm_baseline(rid,1)
+    assert confirmed['status']=='completed' and confirmed['approval']['baseline_version']==1
+    assert choose()['approval']==confirmed['approval']
+    assert service.expand_suite(rid,'existing-suite-only')['status']=='completed'
+    assert (executor.scenes,len(executor.jobs))==calls
+    assert service.package_file(rid,stored['id']).read_bytes()==package_bytes
+
+
+def test_select_baseline_rejects_changed_busy_unresolved_and_damaged_images(runtime,monkeypatch):
+    service,executor,engine=runtime
+    first=baseline(service,['learning-ruishi-rect-580x320']);rid=first['id']
+    service.generate_baseline(rid,'second-for-safe-selection')
+    latest=settled(service,rid)
+    request=dict(expected_version=2,expected_revision=latest['revision'],sha256=first['baseline']['sha256'])
+    def select(version=1,**override):
+        return service.select_baseline(rid,version,**{**request,**override})
+    for overrides in ({'sha256':'f'*64},{'expected_version':3},{'expected_revision':0},{'expected_revision':True}):
+        with pytest.raises(UserError):select(**overrides)
+    for version in (True,0,3,'1'):
+        with pytest.raises(UserError):select(version)
+    run=service._run(rid)
+    for target,key,value in [
+        (run,'busy',True),(run['baseline'],'query_required',True),(run['masters'][0],'query_required',True),
+        (run['outputs'][0],'background_repair_pending',True),(run['baseline_versions'][0],'status','failed'),
+        (run['baseline_versions'][0],'simulated',False),(run['params'],'concept',{'id':'upload'}),
+        (run,'kind','shared_canvas_adaptation'),
+    ]:
+        with monkeypatch.context() as m:
+            m.setitem(target,key,value)
+            with pytest.raises(UserError):select()
+    assert service.get(rid)['revision']==latest['revision']
+    service.image(rid,'baseline','baseline',1).write_bytes(b'changed')
+    with pytest.raises(UserError,match='校验'):select()
+    assert service.get(rid)['baseline']==latest['baseline'] and len(executor.jobs)==2
+
+
+def test_select_baseline_rechecks_revision_after_hashing_without_holding_the_queue_lock(runtime,monkeypatch):
+    service,executor,engine=runtime
+    first=baseline(service,['learning-ruishi-rect-580x320']);rid=first['id']
+    service.generate_baseline(rid,'another-baseline-before-race')
+    latest=settled(service,rid)
+    original=service._checked_file
+    def concurrent_change(*args):
+        assert not engine.lock._is_owned()
+        path=original(*args)
+        with engine.lock:
+            service._save(service._run(rid))
+        return path
+    monkeypatch.setattr(service,'_checked_file',concurrent_change)
+    with pytest.raises(UserError,match='更新|变化'):
+        service.select_baseline(rid,1,expected_version=2,expected_revision=latest['revision'],
+                                sha256=first['baseline']['sha256'])
+    assert service.get(rid)['baseline']['version']==2 and len(executor.jobs)==2

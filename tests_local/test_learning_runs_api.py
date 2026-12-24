@@ -299,3 +299,56 @@ def test_uploaded_concept_exact_ratio_full_default_and_confirmed_group_routing(p
     direct=next(o for o in saved['outputs'] if o['concept_route']=='direct')
     assert direct['raw_sha256']==item['id'] and direct['provider_task_id'] is None
     assert not list((engine.settings.output/'.cache'/'learning-runs'/rid/'baselines').glob('*.simulation.json'))
+
+
+def test_select_historical_baseline_http_is_local_and_next_generation_never_overwrites(production_learning_api,monkeypatch):
+    import hashlib
+    from pathlib import Path
+    engine,request=production_learning_api
+    runtime=engine.learning_runtime
+    calls=[]
+    original=runtime.executor.generate_image
+    def distinct_image(job,stop_event):
+        calls.append((job['kind'],next((ref['path'] for ref in job['reference_bindings'] if ref['kind']=='confirmed_baseline'),None)))
+        if job['kind']!='baseline':return original(job,stop_event)
+        path=Path(job['output']);path.parent.mkdir(parents=True,exist_ok=True)
+        Image.new('RGB',(640,360),(len(calls)*30,90,120)).save(path)
+        return dict(source=str(path),sha256=hashlib.sha256(path.read_bytes()).hexdigest(),simulated=False,
+                    actual_prompt='测试画面-'+str(len(calls)),provider_task_id='test-image-'+str(len(calls)))
+    monkeypatch.setattr(runtime.executor,'generate_image',distinct_image)
+    params={'channel':'学习机','t1':'六个正方形，折一折，变出正方体！','font':'none','ip':'none','style':'random',
+            'pids':['learning-baidu-512x512']}
+    status,run=request('/api/learning-machine/runs','POST',{'params':params,'idempotency_key':'select-baseline-production'})
+    assert status==200
+    rid=run['id'];base='/api/learning-machine/runs/'+rid
+    versions=[]
+    for n in [1,2,3]:
+        assert request(base+'/baseline','POST',{'idempotency_key':'test-generate-'+str(n)})[0]==200
+        run=settled(request,rid)
+        versions.append(run['baseline'])
+    before=[request(row['image_url'])[1] for row in versions]
+    assert len(set(before))==3
+    assert request(base+'/confirm','POST',{'baseline_version':1})[0]==409
+    status,run=request(base+'/confirm','POST',{'baseline_version':3})
+    assert status==200 and run['approval']['confirmed']
+    choice={'baseline_version':2,'expected_version':3,'expected_revision':run['revision'],'sha256':versions[1]['sha256']}
+    assert request(base+'/select-baseline','POST',{**choice,'sha256':versions[2]['sha256']})[0]==409
+    status,chosen=request(base+'/select-baseline','POST',choice)
+    assert status==200 and chosen['approval'] is None and chosen['status']=='waiting_for_confirmation'
+    assert chosen['baseline']==versions[1] and chosen['baseline_versions']==[versions[0],versions[2]]
+    assert len(calls)==3 and all(row['version']==0 for row in chosen['outputs'])
+    runtime.reload()
+    assert request(base)[1]['baseline']==versions[1]
+    assert request(base+'/expand','POST',{'idempotency_key':'must-not-expand-unapproved'})[0]==409
+    assert request(base+'/confirm','POST',{'baseline_version':2})[0]==200
+    assert request(base+'/expand','POST',{'idempotency_key':'stale-approval','expected_baseline_version':3})[0]==409
+    assert request(base+'/expand','POST',{'idempotency_key':'selected-suite','expected_baseline_version':2})[0]==200
+    completed=settled(request,rid)
+    assert completed['status']=='completed'
+    assert completed['outputs'][0]['baseline_version']==2
+    assert Path(calls[3][1]).read_bytes()==before[1]
+    assert request(base+'/baseline','POST',{'idempotency_key':'next-after-select'})[0]==200
+    next_run=settled(request,rid)
+    assert next_run['baseline']['version']==4
+    assert sorted(row['version'] for row in next_run['baseline_versions'])==[1,2,3]
+    assert [request(row['image_url'])[1] for row in versions]==before

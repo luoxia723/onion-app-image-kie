@@ -397,3 +397,93 @@ test('学习机概念图入口默认全选，查看上传图时只创建待确�
  assert.equal(calls[0].body.params.concept.button_text,'开始学习');
  assert.equal(execute('LEARNING_RUNS.current.baseline.uploaded'),true);
 });
+
+function withOldBaseline(){
+ const run=readyRun({mode:'real',revision:7});
+ run.baseline_versions=[{...run.baseline,sha256:'1'.repeat(64),prompt:'第一版实际提示词'}];
+ run.baseline={...run.baseline,version:2,sha256:'2'.repeat(64),image_url:'/base2.png'};
+ return run;
+}
+
+test('历史基准图在页面和详情均可选用，切换不生图，确认后只扩所选版本',async()=>{
+ let current=withOldBaseline();const calls=[];
+ const {execute,context}=setup(async(path,verb,data)=>{
+  calls.push({path,verb,data});
+  if(path.endsWith('/select-baseline'))current={...current,baseline:current.baseline_versions[0],baseline_versions:[current.baseline],revision:8,approval:null};
+  if(path.endsWith('/confirm'))current={...current,approval:approval(current),revision:9};
+  return structuredClone(current);
+ });
+ context.run=current;
+ execute('installLearningRun(run);S.view="learning-run";setLearningBaselineVersion("1")');
+ const preview=execute('viewProductionBaseline(run,false)');
+ assert.match(preview,/使用所选版本/);assert.match(preview,/不重新生图/);
+ assert.doesNotMatch(preview,/切回当前版本后才能确认|onclick="confirmAndExpandLearningRun\(\)"|onclick="learningRunAction\('expand'\)"/);
+ assert.equal(calls.length,0);
+ execute('openLearningImage("/base1.png","旧基准图","baseline","baseline",1)');
+ assert.match(execute('viewLearningImageDetails(run)'),/使用所选版本/);
+ await execute('selectLearningBaseline(1)');
+ assert.equal(calls.length,1);
+ assert.equal(calls[0].path,'/learning-machine/runs/run-one/select-baseline');
+ assert.equal(calls[0].verb,'POST');
+ assert.deepEqual({...calls[0].data},{baseline_version:1,expected_version:2,expected_revision:7,sha256:'1'.repeat(64)});
+ assert.equal(execute('LEARNING_RUNS.current.baseline.version'),1);
+ assert.equal(execute('S.learningImagePreview'),null);
+ assert.match(execute('viewLearningRun()'),/第1版 · 当前/);
+ assert.equal(execute('learningBaselineApproved(LEARNING_RUNS.current)'),false);
+ await execute('confirmAndExpandLearningRun()');
+ assert.deepEqual(calls.slice(1).map(x=>x.path.split('/').pop()),['confirm','expand']);
+ assert.equal(calls[1].data.baseline_version,1);
+ assert.equal(calls[2].data.expected_baseline_version,1);
+});
+
+test('历史预览不能误扩已确认的其他版本，忙碌或回执待定时不切换',async()=>{
+ const run=withOldBaseline(),calls=[];run.approval=approval(run);
+ const {execute,context}=setup(async(...args)=>{calls.push(args);return run});
+ context.run=run;execute('installLearningRun(run);S.view="learning-run";setLearningBaselineVersion(1)');
+ assert.doesNotMatch(execute('viewProductionBaseline(run,false)'),/onclick="learningRunAction\('expand'\)"/);
+ await execute('confirmAndExpandLearningRun()');
+ await execute('learningRunAction("expand")');
+ run.busy=true;await execute('selectLearningBaseline(1)');
+ run.busy=false;run.baseline.query_required=true;await execute('selectLearningBaseline(1)');
+ assert.equal(calls.length,0);
+});
+
+test('历史基准选择防连点且迟到的回复不会覆盖刚打开的其他任务',async()=>{
+ const run=withOldBaseline();let release;const calls=[];
+ const {execute,context}=setup(path=>{calls.push(path);return new Promise(resolve=>{release=resolve})});
+ context.run=run;execute('installLearningRun(run);S.view="learning-run";setLearningBaselineVersion(1)');
+ const first=execute('selectLearningBaseline(1)');
+ await execute('selectLearningBaseline(1)');
+ assert.equal(calls.length,1);
+ execute('viewEpoch++;installLearningRun({...run,id:"other"})');
+ release({...run,baseline:run.baseline_versions[0],baseline_versions:[run.baseline],revision:8});
+ await first;
+ assert.equal(execute('LEARNING_RUNS.current.id'),'other');
+ assert.equal(execute('LEARNING_RUNS.actionBusy'),false);
+});
+
+test('三版中可用回中间一版，当前已有这一版整套时不重复扩套',async()=>{
+ const run=withOldBaseline(),calls=[];
+ run.baseline_versions.push(run.baseline);
+ run.baseline={...run.baseline,version:3,sha256:'3'.repeat(64),image_url:'/base3.png'};
+ run.suite={status:'completed',baseline_version:2};
+ run.outputs=[{version:1,status:'done',image_url:'/done.png',baseline_version:2}];
+ run.counts.output_count=1;
+ const selected={...run,baseline:run.baseline_versions[1],baseline_versions:[run.baseline_versions[0],run.baseline],revision:8};
+ const {execute,context}=setup(async(path,verb,data)=>{
+  calls.push({path,data});
+  if(path.endsWith('/select-baseline'))return selected;
+  if(path.endsWith('/confirm'))return {...selected,approval:approval(selected),status:'completed',revision:9};
+  throw new Error('不应重新生图或扩套');
+ });
+ context.run=run;
+ execute('installLearningRun(run);S.view="learning-run";setLearningBaselineVersion("2")');
+ assert.match(execute('viewProductionBaseline(run,false)'),/正在查看第 2 版，当前使用第 3 版/);
+ await execute('selectLearningBaseline(2)');
+ assert.equal(calls[0].data.baseline_version,2);
+ assert.equal(calls[0].data.expected_version,3);
+ assert.match(execute('viewProductionBaseline(LEARNING_RUNS.current,false)'),/确认此图并查看已有成品/);
+ await execute('confirmAndExpandLearningRun()');
+ assert.deepEqual(calls.map(x=>x.path.split('/').pop()),['select-baseline','confirm']);
+ assert.equal(execute('productionStage(LEARNING_RUNS.current)'),'results');
+});

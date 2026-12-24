@@ -318,6 +318,8 @@ class LearningRuntime:
                                         image_url=self._url(run,'source',str(s['image_index']))) for s in run['sources']]
         value['baseline']=self._public_row(run,run['baseline'],'baseline')
         value['baseline_versions']=[self._public_row(run,v,'baseline') for v in run.get('baseline_versions',[])]
+        if value['baseline_versions']:
+            value['baseline_selection_blocked']=self._baseline_selection_blocker(run)
         value['approval']=copy.deepcopy(run.get('approval'))
         value['baseline_source']=copy.deepcopy(run.get('baseline_source')) if inherited else None
         value['suite']=copy.deepcopy(run['suite'])
@@ -994,8 +996,14 @@ class LearningRuntime:
                 path=self._execution_path(run,baseline,Path(run['directory'])/'baselines'/f"v{baseline['version']}.png")
                 baseline.update(status='queued',raw_path=str(path))
             else:
-                if old.get('version'):run['baseline_versions'].append(copy.deepcopy(old))
-                baseline=dict(id='baseline',version=old.get('version',0)+1,status='queued',raw_path=str(Path(run['directory'])/'baselines'/f"v{old.get('version',0)+1}.png"))
+                # The selected baseline need not be the highest version on disk.
+                history=run['baseline_versions']
+                if old.get('version'):
+                    history.append(copy.deepcopy(old))
+                    history.sort(key=lambda row:row['version'])
+                version=history[-1]['version']+1 if history else 1
+                baseline=dict(id='baseline',version=version,status='queued',
+                              raw_path=str(Path(run['directory'])/'baselines'/f'v{version}.png'))
                 run['baseline']=baseline
             run.update(status='generating_baseline',approval=None);self._save(run)
             def work():
@@ -1035,6 +1043,73 @@ class LearningRuntime:
             self._launch(run,work)
             return self._public(run)
 
+    def _baseline_selection_blocker(self,run):
+        if run.get('kind')=='shared_canvas_adaptation' or run['params'].get('concept'):
+            return '本批次使用固定来源图，不能切换基准图。'
+        if run['busy'] or run['id'] in self._packaging:
+            return '请等待当前操作结束后再切换基准图。'
+        for row in (run['baseline'],*run['masters'],*run['outputs']):
+            if row.get('query_required') or row.get('provider_query_retry') or row.get('background_repair_pending'):
+                return '请先恢复未完成的图片或背景任务，再切换基准图。'
+            if row.get('status')=='interrupted' and self._has_receipt(row):
+                return '请先恢复中断的图片任务，再切换基准图。'
+            if row.get('status')=='failed' and run['mode']=='real':
+                from .kie_recovery import pending_receipt
+                target=self._kie_target(run,row)
+                if target and pending_receipt(target[1]):
+                    return '还有图片未收到生图回执，请等待原任务查询完成。'
+        return None
+
+    def select_baseline(self,rid,baseline_version,*,expected_version,expected_revision,sha256):
+        """Select a frozen revision without generating, confirming or overwriting any image."""
+        if (any(type(v) is not int or v<=0 for v in (baseline_version,expected_version,expected_revision))
+                or not isinstance(sha256,str) or not re.fullmatch('[a-f0-9]{64}',sha256)):
+            raise UserError('请刷新后重新选择已完成的基准图',409)
+
+        def target():
+            self._maintenance()
+            run=self._run(rid)
+            if reason:=self._baseline_selection_blocker(run):
+                raise UserError(reason,409)
+            current=run['baseline']
+            if current['version']==baseline_version and current.get('sha256')==sha256 and current['status']=='done':
+                # A repeated click or lost response must not invalidate a later confirmation.
+                return run,None
+            if current['version']!=expected_version or run['revision']!=expected_revision:
+                raise UserError('基准图或任务已更新，请刷新后重新选择',409)
+            selected=next((v for v in run['baseline_versions'] if v['version']==baseline_version),None)
+            if (not selected or selected.get('id')!='baseline' or selected.get('status')!='done'
+                    or selected.get('sha256')!=sha256 or selected.get('query_required')
+                    or selected.get('simulated') is not (run['mode']=='simulation')):
+                raise UserError('所选基准图未完成、已变化或制作模式不一致',409)
+            return run,selected
+
+        with self.engine.lock:
+            run,selected=target()
+            if selected is None:return self._public(run)
+            directory=run['directory']
+            proof=dict(raw_path=selected.get('raw_path',''),sha256=sha256)
+        self._checked_file({'directory':directory},proof)
+        with self.engine.lock:
+            run,selected=target()
+            if selected is None:return self._public(run)
+            if run['directory']!=directory or selected.get('raw_path')!=proof['raw_path']:
+                raise UserError('基准图文件已变化，请刷新后重新选择',409)
+            # Move the original rows, including their prompts, asset bindings and receipts.
+            history=[v for v in run['baseline_versions'] if v is not selected]
+            history.append(run['baseline'])
+            history.sort(key=lambda row:row['version'])
+            updated={**run,'baseline':selected,'baseline_versions':history,'approval':None,
+                     'status':'waiting_for_confirmation','error':''}
+            self._save(updated)
+            self.runs[rid]=updated
+            return self._public(updated)
+
+    @staticmethod
+    def _suite_ready(run,baseline):
+        return (run['suite'].get('status')=='completed' and run['suite'].get('baseline_version')==baseline['version']
+                and all(o['status']=='done' and o.get('baseline_version')==baseline['version'] for o in run['outputs']))
+
     def confirm_baseline(self,rid,baseline_version):
         with self.engine.lock:
             run=self._run(rid);self._maintenance();baseline=run['baseline']
@@ -1042,7 +1117,8 @@ class LearningRuntime:
                 raise UserError('请先查看本次已完成的基准图，再确认当前版本',409)
             self._checked_file(run,baseline)
             run['approval']=dict(confirmed=True,baseline_version=baseline_version,sha256=baseline['sha256'],mode=run['mode'],confirmed_at=time.time())
-            run['status']='baseline_confirmed';self._save(run)
+            run['status']='completed' if self._suite_ready(run,baseline) else 'baseline_confirmed'
+            self._save(run)
             return self._public(run)
 
     def _approved(self,run):
@@ -1348,15 +1424,17 @@ class LearningRuntime:
             self._launch(run,work)
             return self._public(run)
 
-    def expand_suite(self,rid,idempotency_key):
+    def expand_suite(self,rid,idempotency_key,*,expected_baseline_version=None):
         with self.engine.lock:
             run=self._run(rid);baseline=self._approved(run)
+            if expected_baseline_version is not None and (type(expected_baseline_version) is not int
+                    or expected_baseline_version!=baseline['version']):
+                raise UserError('当前基准图已变化，请刷新后核对再扩套',409)
             if any(o.get('background_repair_pending') for o in run['outputs']):raise UserError('请先恢复未完成的背景处理',409)
             if any(o.get('query_required') for o in run['outputs']):raise UserError('请先恢复状态不明的单张图片查询',409)
             if any(o.get('visual_review') and o['status']!='done' for o in run['outputs']):
                 raise UserError('请先在相应图片卡片处理单张重出的文字审核',409)
-            if (run['suite'].get('status')=='completed' and run['suite'].get('baseline_version')==baseline['version']
-                    and all(o['status']=='done' for o in run['outputs'])):
+            if self._suite_ready(run,baseline):
                 return self._public(run)
             if not self._claim(run,'expand',idempotency_key):return self._public(run)
             # A new request after an uncertain interrupted suite uses the same

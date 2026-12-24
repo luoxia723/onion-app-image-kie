@@ -162,7 +162,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(runtime.get(rid,revision=int(revision) if revision else None))
             if method=='POST' and action=='baseline':return self.json(runtime.generate_baseline(rid,idempotency_key=body.get('idempotency_key'),resume=body.get('resume',False)))
             if method=='POST' and action=='confirm':return self.json(runtime.confirm_baseline(rid,body.get('baseline_version')))
-            if method=='POST' and action=='expand':return self.json(runtime.expand_suite(rid,idempotency_key=body.get('idempotency_key')))
+            if method=='POST' and action=='select-baseline':
+                return self.json(runtime.select_baseline(rid,body.get('baseline_version'),
+                    expected_version=body.get('expected_version'),expected_revision=body.get('expected_revision'),
+                    sha256=body.get('sha256')))
+            if method=='POST' and action=='expand':
+                return self.json(runtime.expand_suite(rid,idempotency_key=body.get('idempotency_key'),
+                    expected_baseline_version=body.get('expected_baseline_version')))
             if method=='POST' and action=='kie-receipt':return self.json(runtime.reconcile_kie_receipt(rid,body))
             if method=='POST' and action=='from-baseline':
                 if runtime.get(rid)['mode']!='real':

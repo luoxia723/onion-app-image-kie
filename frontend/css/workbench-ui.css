@@ -459,3 +459,19 @@ select:focus-visible, textarea:focus-visible, [tabindex]:focus-visible { outline
 .upload-test-control [role=status]:empty { display: none; }
 .settings-field [role=status].ok { color: var(--success); }
 .settings-field [role=status].ng { color: var(--danger); }
+
+.baseline-selection {
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 12px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line, #dce4ee);
+}
+.baseline-selection > .field-help { margin: 0; line-height: 1.6; }
+.baseline-selection > .field-help:first-child { font-weight: 600; color: var(--ink); }
+.learning-image-info .baseline-selection { margin-block: 12px; }
+@media (min-width: 934px) and (max-width: 1050px) {
+  .learning-baseline-layout { grid-template-columns: minmax(0, 1fr) 282px; gap: 14px; }
+  .learning-baseline-summary { grid-template-columns: 1fr; padding: 18px; gap: 12px; }
+  .learning-baseline-summary dl { gap: 10px; }
+}
