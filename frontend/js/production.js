@@ -41,11 +41,22 @@ async function confirmAndExpandLearningRun(){
  }finally{LEARNING_RUNS.confirmingSuite=false}
 }
 function productionSuiteReady(run){return run.suite?.status==='completed'&&run.suite.baseline_version===run.baseline?.version&&learningRunOutputsReady(run)}
+function heldLearningText(run,row){
+ return run?.review_at_delivery&&row?.status==='visual_hold'&&row.visual_review&&row.visual_review.text_expected!==false
+  &&!row.query_required&&!needsKieReceiptReview(row);
+}
+function resumeLearningTextBatch(run){
+ return run.review_at_delivery&&run.suite?.baseline_version===run.baseline?.version&&['failed','interrupted','completed','generating'].includes(run.suite?.status)
+  &&run.masters?.some(m=>heldLearningText(run,m))
+  &&run.masters.every(m=>m.status==='done'||heldLearningText(run,m))
+  &&run.outputs.every(o=>['done','blocked'].includes(o.status)&&!o.query_required&&!o.background_repair_pending);
+}
 function productionExpandButton(run,busy,id='learning-run-expand'){
  const rows=[...(run.masters||[]),...(run.outputs||[])],complete=productionSuiteReady(run);
  const needsReview=rows.some(needsKieReceiptReview);
  const label=complete?'这一套已完成':needsReview?'等待回执核对'
   :rows.some(row=>kieRecoveryAction(row)==='resume')?'恢复整套查询'
+  :resumeLearningTextBatch(run)?'继续制作成品'
   :['failed','interrupted','completed'].includes(run.suite?.status)?'恢复未完成图片'
   :isSharedCanvasRun(run)?'生成共用母版':'扩展整套';
  return `<button class="primary" id="${id}" ${busy||!learningBaselineApproved(run)||complete||needsReview?'disabled':''} onclick="learningRunAction('expand')">${label}</button>`;
@@ -100,6 +111,7 @@ function toggleProductionMaster(id){S.learningExpandedMaster=S.learningExpandedM
 function productionVisualLabel(row){
  const kie=kieRecoveryStatus(row);if(kie)return kie;
  const review=row.visual_review;
+ if(row.status==='done'&&row.final_review)return '成品待核对';
  if(row.status==='processing'&&review){
   if(review.status==='repairing')return '正在修复文字';
   if(review.status==='reviewing_repair')return 'Luna 正在复审';
@@ -107,10 +119,12 @@ function productionVisualLabel(row){
  }
  return LEARNING_IMAGE_STATUS[row.status]||row.status;
 }
-function viewProductionVisual(kind,row,busy,current){
+function viewProductionVisual(kind,row,busy,current,run=LEARNING_RUNS.current){
  const review=row.visual_review;if(!review)return '';
- const buttons=[],held=row.status==='visual_hold'&&current&&!needsKieReceiptReview(row);
+ const finish=current&&heldLearningText(run,row);
+ const buttons=[],held=row.status==='visual_hold'&&current&&!finish&&!needsKieReceiptReview(row);
  const action=(name,label)=>`<button ${busy?'disabled':''} onclick="resolveLearningVisual('${kind}',${learningRunJs(row.id)},'${name}')">${label}</button>`;
+ if(finish&&kind==='master')buttons.push(action('finish','继续制作本组'));
  if(held&&review.can_accept)buttons.push(action('accept','确认无误，继续制作'));
  if(held&&review.can_repair)buttons.push(action('repair','确认有问题，修复文字'));
  if(held&&review.can_recompose)buttons.push(action('recompose','重新构图本组'));
@@ -120,34 +134,53 @@ function viewProductionVisual(kind,row,busy,current){
   reviewing:'Luna 正在审核',repairing:'Nano Banana 正在修复',reviewing_repair:'Luna 正在复审',
   unavailable:'Luna 审核未完成',needs_review:'待核对文字'}[review.status];
  const labels={pass:'通过',repair:'发现问题',review:'有疑点',unavailable:'接口暂不可用'};
- const assessments=[['初审',review.first],['独立复核',review.verification],['修复后初审',review.after],['修复后复核',review.after_verification]];
+ const assessments=[['初审',review.first],['独立复核',review.verification],['自动复核',review.before_suite_recheck],
+  ['修复后初审',review.after],['修复后复核',review.after_verification],['修复后自动复核',review.after_suite_recheck]];
  const focal=[review.before_focus,review.after_focus].filter(Boolean).map(item=>
-  `<details open><summary>疑字局部复核 · ${esc(labels[item.verdict]||item.verdict)}</summary>${item.checks.filter(check=>check.text).map(check=>`<p class="field-help">读到「${esc(check.text)}」</p>`).join('')}</details>`).join('');
+  `<details open><summary>疑字局部复核 · ${esc(labels[item.verdict]||item.verdict)}</summary>${(Array.isArray(item.checks)?item.checks:[]).filter(check=>check?.text).map(check=>`<p class="field-help">读到「${esc(check.text)}」</p>`).join('')}</details>`).join('');
  const brush=[review.before_brush,review.after_brush].filter(Boolean).map(item=>
   `<details open><summary>原图笔触复核 · ${esc(labels[item.verdict]||item.verdict)}</summary><p class="field-help">${esc(item.detail||'可重试复核')}</p></details>`).join('');
  return `<div class="learning-visual-review"><h4>文字审核</h4><p class="field-help">${esc(state||'')}</p>${held&&review.can_repair?'<p class="field-help">确认问题后将发起一次 Nano Banana 修复。</p>':''}<div class="learning-detail-actions">${buttons.join('')}${review.original_url?`<a href="${esc(review.original_url)}" target="_blank" rel="noopener">查看审核原图</a>`:''}${review.repair_url?`<a href="${esc(review.repair_url)}" target="_blank" rel="noopener">查看修复图</a>`:''}</div>${focal}${brush}${assessments.filter(([,item])=>item).map(([label,item])=>`<details ${held?'open':''}><summary>${label} · ${esc(labels[item.verdict]||item.verdict)}</summary>${item.body?`<p class="field-help">${esc(item.body)}</p>`:''}${item.issues?.length?`<ul>${item.issues.map(issue=>`<li>${esc(issue.where)} ${esc(issue.detail)}</li>`).join('')}</ul>`:''}</details>`).join('')}</div>`;
 }
+function openLearningFinalReviews(){
+ S.learningRunChannel='';S.learningOutputFilter='final';setLearningStage('results');
+}
+function viewProgressReview(run,busy){
+ if(resumeLearningTextBatch(run)){
+  return `<div class="learning-final-note" role="status"><strong>已有母版可继续制作</strong><span>沿用已生成的图片，文字疑点留到成品页核对。需要扩展背景的版位仍按原计划制作。</span>${productionExpandButton(run,busy,'learning-continue-results')}</div>`;
+ }
+ const flagged=run.outputs.filter(o=>o.status==='done'&&o.final_review);
+ if(flagged.length)return `<div class="learning-final-note"><strong>${flagged.length} 张成品有文字提示</strong><button onclick="openLearningFinalReviews()">查看标记成品</button></div>`;
+ return run.review_at_delivery&&busy?'<p class="field-help">工作台正在自动检查文字，完成后请在成品页挑选。</p>':'';
+}
 function viewProductionProgress(run,busy){
  const outputs=run.outputs||[],done=outputs.filter(o=>o.status==='done').length,masters=run.masters||[],complete=masters.filter(m=>m.status==='done').length;
- return `<div class="learning-progress-layout"><div><section class="card production-progress"><div class="section-heading"><h2>整体进度</h2><span>${done}/${outputs.length}张成品</span></div><progress value="${done}" max="${Math.max(1,outputs.length)}" aria-label="成品完成进度"></progress><p class="field-help">显示实际完成数量，不估算剩余时间。</p></section><section class="card production-masters"><div class="section-heading"><h2>母版制作</h2><span class="field-help">共${masters.length}组 · ${complete}组完成</span></div><div class="workspace-table-scroll"><table class="workspace-table"><thead><tr><th>画面与画幅</th><th>状态</th><th>操作</th></tr></thead><tbody>${masters.map(m=>`<tr><td>${esc(productionMasterType(m))}<small class="workspace-progress">${esc(m.aspect_ratio||'')} · ${esc(m.group_id||m.id)}${m.concept_route?' · '+esc(learningConceptRouteLabel(m.concept_route)):''}</small></td><td><span class="status-pill ${m.status==='done'?'completed':m.query_required||['failed','interrupted','visual_hold'].includes(m.status)?'attention':'running'}">${esc(productionVisualLabel(m))}</span></td><td><button class="link-button" aria-expanded="${S.learningExpandedMaster===m.id}" onclick="toggleProductionMaster(${learningRunJs(m.id)})">查看记录</button>${m.image_url?`<button class="link-button" onclick="openLearningImage(${learningRunJs(m.image_url)},${learningRunJs('母版 '+(m.group_id||m.id))},'master',${learningRunJs(m.id)},${m.version})">查看图片</button>`:''}${viewProductionMasterActions(run,m,busy)}</td></tr>${S.learningExpandedMaster===m.id?`<tr><td colspan="3"><div class="production-master-detail">${m.error?`<p class="inline-error">${esc(m.error)}</p>`:''}${viewLearningActualPrompt(run,m,'master',m.id,true)}</div></td></tr>`:''}`).join('')}</tbody></table></div></section></div><aside class="card production-task-summary"><h2>任务信息</h2><p class="status-pill ${learningBaselineApproved(run)?'completed':'attention'}">${isSharedCanvasRun(run)?'来源图已固定':learningBaselineApproved(run)?'当前基准图已确认':'等待确认基准图'}</p>${run.baseline?.image_url?`<img src="${esc(run.baseline.image_url)}" alt="本批视觉来源" loading="lazy">`:''}<p class="field-help">${outputs.length}张成品 · ${run.mode==='real'?'真实制作':'历史模拟'}</p><button onclick="setLearningStage('results')">查看已有${done}张成品</button>${productionExpandButton(run,busy,'learning-progress-resume')}<p class="field-help">${busy?'当前制作结束后可恢复，成功结果保留。':'恢复继续未完成分支，已有远端任务沿原请求查询。'}</p><p class="field-help">可离开此页面；请保持本机服务运行。</p></aside></div>`;
+ return `<div class="learning-progress-layout"><div><section class="card production-progress"><div class="section-heading"><h2>整体进度</h2><span>${done}/${outputs.length}张成品</span></div><progress value="${done}" max="${Math.max(1,outputs.length)}" aria-label="成品完成进度"></progress><p class="field-help">显示实际完成数量，不估算剩余时间。</p>${viewProgressReview(run,busy)}</section><section class="card production-masters"><div class="section-heading"><h2>母版制作</h2><span class="field-help">共${masters.length}组 · ${complete}组完成</span></div><div class="workspace-table-scroll"><table class="workspace-table"><thead><tr><th>画面与画幅</th><th>状态</th><th>操作</th></tr></thead><tbody>${masters.map(m=>`<tr><td>${esc(productionMasterType(m))}<small class="workspace-progress">${esc(m.aspect_ratio||'')} · ${esc(m.group_id||m.id)}${m.concept_route?' · '+esc(learningConceptRouteLabel(m.concept_route)):''}</small></td><td><span class="status-pill ${m.status==='done'?'completed':m.query_required||['failed','interrupted','visual_hold'].includes(m.status)?'attention':'running'}">${esc(heldLearningText(run,m)?'可继续制作':productionVisualLabel(m))}</span></td><td><button class="link-button" aria-expanded="${S.learningExpandedMaster===m.id}" onclick="toggleProductionMaster(${learningRunJs(m.id)})">查看记录</button>${m.image_url?`<button class="link-button" onclick="openLearningImage(${learningRunJs(m.image_url)},${learningRunJs('母版 '+(m.group_id||m.id))},'master',${learningRunJs(m.id)},${m.version})">查看图片</button>`:''}${viewProductionMasterActions(run,m,busy)}</td></tr>${S.learningExpandedMaster===m.id?`<tr><td colspan="3"><div class="production-master-detail">${m.error?`<p class="inline-error">${esc(m.error)}</p>`:''}${viewLearningActualPrompt(run,m,'master',m.id,true)}</div></td></tr>`:''}`).join('')}</tbody></table></div></section></div><aside class="card production-task-summary"><h2>任务信息</h2><p class="status-pill ${learningBaselineApproved(run)?'completed':'attention'}">${isSharedCanvasRun(run)?'来源图已固定':learningBaselineApproved(run)?'当前基准图已确认':'等待确认基准图'}</p>${run.baseline?.image_url?`<img src="${esc(run.baseline.image_url)}" alt="本批视觉来源" loading="lazy">`:''}<p class="field-help">${outputs.length}张成品 · ${run.mode==='real'?'真实制作':'历史模拟'}</p><button onclick="setLearningStage('results')">查看已有${done}张成品</button>${productionExpandButton(run,busy,'learning-progress-resume')}<p class="field-help">${busy?'当前制作结束后可恢复，成功结果保留。':'恢复继续未完成分支，已有远端任务沿原请求查询。'}</p><p class="field-help">可离开此页面；请保持本机服务运行。</p></aside></div>`;
 }
-function setLearningOutputFilter(value){if(!['all','issues','done'].includes(value))return;S.learningOutputFilter=value;render()}
+function setLearningOutputFilter(value){if(!['all','issues','done','final'].includes(value))return;S.learningOutputFilter=value;render()}
 function productionOutputHasIssue(output){return ['failed','blocked','interrupted','visual_hold'].includes(output.status)||output.query_required||output.logo_refresh_pending||output.background_repair_pending}
 function viewLearningReviewToolbar(run,busy){
  const total=run.outputs?.length||0;
  const versions=learningReadyVersions(run),ready=Object.keys(versions).length;
  const selected=Object.keys(reviewedDeliveryVersions(learningDeliveryScope(run),versions)).length;
- const all=ready>0&&selected===ready,exportReady=learningRunOutputsReady(run)&&selected===total;
+ const flagged=(run.outputs||[]).filter(o=>o.final_review&&versions[o.id]);
+ const pending=flagged.filter(o=>!learningSelected(run,o)).length;
+ const all=selected>0&&(selected===ready||ready>flagged.length&&selected===ready-pending),exportReady=learningRunOutputsReady(run)&&selected===total;
+ const bulkLabel=all?'取消全选':flagged.length?'全选无提示图片':ready===total?'全选':'全选已完成';
  return `<div class="delivery-review-toolbar learning-review-toolbar">
-  <span class="delivery-review-count" role="status">已选 ${selected} / ${total} 张</span><div class="row delivery-review-tools">
-   <button id="learning-select-all" ${!ready||busy?'disabled':''} title="应用到本批次所有已完成图片" onclick="setLearningDeliveryReview(${!all})">${all?'取消全选':ready===total?'全选':'全选已完成'}</button>
+  <span class="delivery-review-count" role="status">已选 ${selected} / ${total} 张${pending?' · '+pending+' 张待核对，确认后请逐张勾选':''}</span><div class="row delivery-review-tools">
+   <button id="learning-select-all" ${!ready||busy||(!all&&ready===flagged.length)?'disabled':''} title="${all?'取消本批选择':flagged.length?'有提示的成品须逐张核对并勾选':'应用到本批次所有已完成图片'}" onclick="setLearningDeliveryReview(${!all})">${bulkLabel}</button>
    <button class="primary" id="learning-run-package" ${busy||!exportReady?'disabled':''} title="${exportReady?'导出当前选中的整套成品':'选中全部成品后可导出'}" onclick="packageLearningRun()">${run.mode==='simulation'?'导出演练图包':'导出整套'}</button>
   </div>
  </div>`;
 }
 function viewProductionResults(run,busy){
- const outputs=run.outputs||[],filter=S.learningOutputFilter||'all',visible=outputs.filter(o=>filter==='all'||filter==='issues'&&productionOutputHasIssue(o)||filter==='done'&&o.status==='done');
- return `<section class="learning-run-results" id="learning-run-results" tabindex="-1"><div class="section-heading"><h2>按渠道审核成品</h2><label>渠道 <select aria-label="筛选成品渠道" onchange="filterLearningRunChannel(this.value)"><option value="">全部渠道</option>${[...new Set(outputs.map(o=>o.platform||o.channel||'其他渠道'))].map(channel=>`<option value="${esc(channel)}" ${S.learningRunChannel===channel?'selected':''}>${esc(channel)}</option>`).join('')}</select></label></div><div class="workspace-tabs result-status-tabs" role="tablist" aria-label="成品状态">${[['all','全部',outputs.length],['issues','待处理',outputs.filter(productionOutputHasIssue).length],['done','已完成',outputs.filter(o=>o.status==='done').length]].map(([key,label,n])=>`<button role="tab" aria-selected="${filter===key}" onclick="setLearningOutputFilter('${key}')">${label} <small>${n}</small></button>`).join('')}</div>${viewLearningReviewToolbar(run,busy)}<div class="learning-channel-groups">${viewLearningOutputGroups(run,visible,busy,learningBaselineApproved(run))||`<div class="card learning-run-placeholder">${outputs.some(o=>o.image_url)?'当前范围没有图片，可调整渠道或状态筛选。':isSharedCanvasRun(run)?'生成共用母版并适配后，成品会显示在这里。':'确认基准图并扩展后，成品会显示在这里。'}</div>`}</div></section>${viewProductionDelivery(run,busy)}`;
+ const outputs=run.outputs||[],flagged=outputs.filter(o=>o.status==='done'&&o.final_review);
+ const filter=S.learningOutputFilter==='final'&&!flagged.length?'all':S.learningOutputFilter||'all';
+ const visible=outputs.filter(o=>filter==='all'||filter==='issues'&&productionOutputHasIssue(o)||filter==='done'&&o.status==='done'||filter==='final'&&o.status==='done'&&o.final_review);
+ const tabs=[['all','全部',outputs.length],['issues','待处理',outputs.filter(productionOutputHasIssue).length],['done','已完成',outputs.filter(o=>o.status==='done').length]];
+ if(flagged.length)tabs.splice(1,0,['final','文字核对',flagged.length]);
+ return `<section class="learning-run-results" id="learning-run-results" tabindex="-1"><div class="section-heading"><h2>按渠道审核成品</h2><label>渠道 <select aria-label="筛选成品渠道" onchange="filterLearningRunChannel(this.value)"><option value="">全部渠道</option>${[...new Set(outputs.map(o=>o.platform||o.channel||'其他渠道'))].map(channel=>`<option value="${esc(channel)}" ${S.learningRunChannel===channel?'selected':''}>${esc(channel)}</option>`).join('')}</select></label></div><div class="workspace-tabs result-status-tabs" role="tablist" aria-label="成品状态">${tabs.map(([key,label,n])=>`<button role="tab" aria-selected="${filter===key}" onclick="setLearningOutputFilter('${key}')">${label} <small>${n}</small></button>`).join('')}</div>${viewLearningReviewToolbar(run,busy)}<div class="learning-channel-groups">${viewLearningOutputGroups(run,visible,busy,learningBaselineApproved(run))||`<div class="card learning-run-placeholder">${outputs.some(o=>o.image_url)?'当前范围没有图片，可调整渠道或状态筛选。':isSharedCanvasRun(run)?'生成共用母版并适配后，成品会显示在这里。':'确认基准图并扩展后，成品会显示在这里。'}</div>`}</div></section>${viewProductionDelivery(run,busy)}`;
 }
 function viewProductionOutputRetry(run,output,busy,approved,current,prefix='learning-output'){
  if(!productionOutputHasIssue(output)||!current)return '';
@@ -156,10 +189,12 @@ function viewProductionOutputRetry(run,output,busy,approved,current,prefix='lear
  if(learningLogoRefreshPending(output))return `<button class="primary" ${busy?'disabled':''} onclick="refreshLearningRunLogos()">重试Logo更新</button>`;
  if(output.recovery_action==='retired_flow')return `<button class="primary" ${busy||!approved?'disabled':''} onclick="configureLearningRunAgain()">按新规则重新配置</button>`;
  if(output.background_repair_pending)return `<button class="primary" ${busy?'disabled':''} onclick="repairLearningOutputBackground(${learningRunJs(output.id)})">${learningBackgroundRepairLabel(output)}</button>`;
+ if(heldLearningText(run,output))return `<button class="primary" ${disabled} onclick="resolveLearningVisual('output',${learningRunJs(output.id)},'finish')">继续制作成品</button>`;
  if(output.status==='visual_hold')return prefix==='learning-detail'?'':`<button class="primary" onclick="openLearningImage('', '文字审核', 'output', ${learningRunJs(output.id)}, ${output.version})">查看文字审核</button>`;
  if(output.status==='blocked'){
   const master=(run.masters||[]).find(row=>row.id===output.master_id);
   if(needsKieReceiptReview(master))return `<button onclick="openLearningImage('', '母版 KIE 回执', 'master', ${learningRunJs(master.id)}, ${master.version})">查看母版回执</button>`;
+  if(heldLearningText(run,master)&&resumeLearningTextBatch(run))return productionExpandButton(run,busy,prefix+'-continue-'+encodeURIComponent(output.id));
   if(master?.status==='visual_hold')return viewProductionMasterActions(run,master,busy);
   return productionExpandButton(run,busy,prefix+'-resume-'+encodeURIComponent(output.id));
  }
@@ -188,6 +223,10 @@ function viewProductionImageActions(run,kind,current,selected){
 function viewProductionMasterActions(run,master,busy){
  if(needsKieReceiptReview(master))return viewLearningKieRecovery(run,'master',master,busy,'progress');
  if(master.status==='visual_hold'){
+  if(heldLearningText(run,master)){
+   if(resumeLearningTextBatch(run))return productionExpandButton(run,busy,'continue-'+encodeURIComponent(master.id));
+   return `<button class="primary" ${busy||!learningBaselineApproved(run)?'disabled':''} onclick="resolveLearningVisual('master',${learningRunJs(master.id)},'finish')">继续制作本组</button>`;
+  }
   const pure=master.concept_route==='pure';
   return `<button class="primary" onclick="openLearningImage('', '${pure?'纯画面审核':'母版文字审核'}', 'master', ${learningRunJs(master.id)}, ${master.version})">${master.visual_review?.status==='unavailable'?'恢复审核':pure?'查看画面审核':'复核文字'}</button>`;
  }
@@ -195,13 +234,22 @@ function viewProductionMasterActions(run,master,busy){
  if(!master.query_required&&!['failed','interrupted'].includes(master.status))return '';
  return `<div class="master-recovery">${productionExpandButton(run,busy,'learning-master-recover-'+encodeURIComponent(master.id))}<small>继续未完成分支，已有成品保留。</small></div>`;
 }
+function viewFinalReviewNote(run,row,current){
+ const review=row.final_review;if(!review||row.status!=='done')return '';
+ const label={unavailable:'自动审核未完成',composition:'请检查文字和布局',defect:'修复后仍发现文字问题',uncertain:review.stage==='after'?'修复后文字仍有疑点':'文字仍有疑点'}[review.reason]||'请核对画面文字';
+ const checked=current&&learningSelected(run,row);
+ return `<div class="learning-final-note ${checked?'is-checked':''}"><strong>${checked?'已核对并选中':esc(label)}</strong>
+  ${review.t1?`<span>正文「${esc(review.t1)}」</span>`:'<span>无正文</span>'}
+  <span>${review.cta?'按钮「'+esc(review.cta)+'」':'无按钮'}</span>
+  ${current&&!checked?'<span>核对无误后勾选。有误可重出本图。</span>':''}</div>`;
+}
 function viewProductionOutput(run,output,busy,approved){
  const versions=learningVersions(output,output.versions),selectedVersion=S.learningOutputVersions?.[output.id]??output.version,selected=versions.find(v=>v.version===selectedVersion)||output,current=selectedVersion===output.version;
  const label=(output.platform||'')+' '+(output.name||'')+' · '+output.width+'×'+output.height+(output.image_index>1?' · 图'+output.image_index:'');
  const regenerate=viewProductionOutputRegenerate(run,output,busy,approved,current);
  const backgroundMore=viewProductionOutputBackground(run,output,busy,current);
  const tags=[output.concept_route?learningConceptRouteLabel(output.concept_route):'',typeof output.main_copy_required==='boolean'?(output.main_copy_required?'有正文':'无正文'):'',typeof output.cta_required==='boolean'?(output.cta_required?'有CTA':'无CTA'):'',selected.logo_template?.asset_id?logoVariantLabel(selected.logo_template.asset_id):typeof output.logo_required==='boolean'?(output.logo_required?'有Logo':'无Logo'):''].filter(Boolean);
- return `<article class="card learning-output-card" data-review-wide="${Number(output.width)>=2*Number(output.height)}" style="--review-ratio:${(Number(output.width)||1)/(Number(output.height)||1)}"><div class="learning-output-heading"><div class="learning-output-label">${viewLearningDeliveryReview(run,selected,current&&!busy)}<h3>${esc(label)}</h3></div><span class="status-pill ${output.status==='done'?'completed':productionOutputHasIssue(output)?'attention':'running'}">${esc(productionVisualLabel(output))}</span></div><div class="learning-output-image ${selected.image_url?'':'without-image'}" ${selected.image_url?`style="aspect-ratio:${Number(output.width)||1}/${Number(output.height)||1}"`:''}>${selected.image_url?learningImageButton(selected,label+' · 第'+selectedVersion+'版','output',output.id):`<div class="learning-run-placeholder">${output.status==='generating'?'正在制作…':output.recovery_action==='retry_export'?'图片已生成，等待压缩导出':productionOutputHasIssue(output)?'本图需要处理':'等待母版与尺寸处理'}</div>`}</div>${tags.length?`<p class="output-content-tags">${tags.map(t=>`<span>${t}</span>`).join('')}</p>`:''}${output.error?`<p class="errtx">${esc(output.error)}</p>`:''}<div class="learning-output-actions">${viewProductionOutputRetry(run,output,busy,approved,current)}${versions.length?`<label>版本<select aria-label="${esc(label)}版本" onchange="setLearningOutputVersion(${learningRunJs(output.id)},this.value)">${versions.map(v=>`<option value="${v.version}" ${v.version===selectedVersion?'selected':''}>第${v.version}版${v.version===output.version?' · 当前':''}</option>`).join('')}</select></label>`:''}<button id="learning-output-detail-${esc(encodeURIComponent(output.id))}" onclick="openLearningImage(${learningRunJs(selected.image_url||'')},${learningRunJs(label)},'output',${learningRunJs(output.id)},${Number(selected.version)||0})">查看详情</button>${current?viewReviewLogoButton(output,'switchLearningReviewLogo',busy):''}${regenerate}${backgroundMore}</div><p class="field-help">${selected.baseline_version?(isSharedCanvasRun(run)?'来源快照第':'基准图第')+selected.baseline_version+'版 · ':''}${learningLogoRefreshPending(output)?'本图为本机Logo更新待恢复，不需要生图':current?'单张重出只更新本图':'正在查看历史版本'}</p>${output.background_repair_pending||learningBackgroundCanRepair(output)||learningBackgroundCanAdjust(output)?viewLearningBackgroundRepairHint(output,run):''}</article>`;
+ return `<article class="card learning-output-card" data-review-wide="${Number(output.width)>=2*Number(output.height)}" style="--review-ratio:${(Number(output.width)||1)/(Number(output.height)||1)}"><div class="learning-output-heading"><div class="learning-output-label">${viewLearningDeliveryReview(run,selected,current&&!busy)}<h3>${esc(label)}</h3></div><span class="status-pill ${output.status==='done'?(output.final_review&&!learningSelected(run,output)?'attention':'completed'):productionOutputHasIssue(output)?'attention':'running'}">${output.final_review&&learningSelected(run,output)?'已核对':esc(productionVisualLabel(output))}</span></div><div class="learning-output-image ${selected.image_url?'':'without-image'}" ${selected.image_url?`style="aspect-ratio:${Number(output.width)||1}/${Number(output.height)||1}"`:''}>${selected.image_url?learningImageButton(selected,label+' · 第'+selectedVersion+'版','output',output.id):`<div class="learning-run-placeholder">${output.status==='generating'?'正在制作…':output.recovery_action==='retry_export'?'图片已生成，等待压缩导出':productionOutputHasIssue(output)?'本图需要处理':'等待母版与尺寸处理'}</div>`}</div>${viewFinalReviewNote(run,selected,current)}${tags.length?`<p class="output-content-tags">${tags.map(t=>`<span>${t}</span>`).join('')}</p>`:''}${output.error?`<p class="errtx">${esc(output.error)}</p>`:''}<div class="learning-output-actions">${viewProductionOutputRetry(run,output,busy,approved,current)}${versions.length?`<label>版本<select aria-label="${esc(label)}版本" onchange="setLearningOutputVersion(${learningRunJs(output.id)},this.value)">${versions.map(v=>`<option value="${v.version}" ${v.version===selectedVersion?'selected':''}>第${v.version}版${v.version===output.version?' · 当前':''}</option>`).join('')}</select></label>`:''}<button id="learning-output-detail-${esc(encodeURIComponent(output.id))}" onclick="openLearningImage(${learningRunJs(selected.image_url||'')},${learningRunJs(label)},'output',${learningRunJs(output.id)},${Number(selected.version)||0})">查看详情</button>${current?viewReviewLogoButton(output,'switchLearningReviewLogo',busy):''}${regenerate}${backgroundMore}</div><p class="field-help">${selected.baseline_version?(isSharedCanvasRun(run)?'来源快照第':'基准图第')+selected.baseline_version+'版 · ':''}${learningLogoRefreshPending(output)?'本图为本机Logo更新待恢复，不需要生图':current?'单张重出只更新本图':'正在查看历史版本'}</p>${output.background_repair_pending||learningBackgroundCanRepair(output)||learningBackgroundCanAdjust(output)?viewLearningBackgroundRepairHint(output,run):''}</article>`;
 }
 function viewProductionDelivery(run,busy){
  const ordinary=isSharedCanvasRun(run)&&run.target_kind==='ordinary';
@@ -215,7 +263,8 @@ function viewProductionSharedPlan(run,busy){
 }
 function viewProductionRun(){
  const run=LEARNING_RUNS.current;if(!run||run.id!==S.learningRunId)return '<section class="card" role="status">正在读取制作任务…</section>';
- const stage=productionStage(run),busy=learningRunBusy(run)||LEARNING_RUNS.actionBusy,error=LEARNING_RUNS.error||run.error;
+ const stage=productionStage(run),busy=learningRunBusy(run)||LEARNING_RUNS.actionBusy;
+ const error=LEARNING_RUNS.error||(resumeLearningTextBatch(run)&&run.error?.includes('复核')?'':run.error);
  const stageViews={baseline:viewProductionBaseline,plan:viewProductionSharedPlan,progress:viewProductionProgress,
   results:viewProductionResults,packages:viewProductionPackages};
  const tabs=productionStages(run).map(([key,title])=>`<button role="tab" id="production-tab-${key}" aria-selected="${stage===key}" ${stage===key?`aria-controls="learning-stage-${key}"`:''} onclick="setLearningStage('${key}')">${title}${key==='results'?'<small>'+run.outputs.filter(o=>o.status==='done').length+'</small>':''}</button>`).join('');

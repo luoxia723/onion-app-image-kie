@@ -62,13 +62,14 @@ def _key(value):
 
 
 class LearningRuntime:
-    def __init__(self,engine,executor=None,*,auto_suite_review=False):
+    def __init__(self,engine,executor=None,*,auto_suite_review=False,review_at_delivery=False):
         self.engine=engine
         if executor is None:
             from .learning_executor import LearningExecutor
             executor=LearningExecutor(engine.settings)
         self.executor=executor
         self.auto_suite_review=auto_suite_review
+        self.review_at_delivery=review_at_delivery
         self.stop_event=threading.Event()
         self.visual_pool=ThreadPoolExecutor(max_workers=4,thread_name_prefix='learning-visual')
         self._closed=False
@@ -213,11 +214,15 @@ class LearningRuntime:
                 return self.regenerate_canvas_master(rid,image_id,key,version,_provider_resume=True)
             return self.regenerate_output(rid,image_id,key,resume=True,expected_version=version)
 
+    def _review_at_delivery(self,run):
+        return (self.review_at_delivery and run['mode']=='real'
+                and run.get('kind')!='shared_canvas_adaptation' and run.get('target_kind')!='ordinary')
+
     def _public_row(self,run,row,kind):
         keep=('id','group_id','master_id','placement_id','platform','name','image_index','width','height','version','status',
               'baseline_version','sha256','prompt','scene_plan','error','query_required','reuse_baseline','content_mode',
               'source_master_id','source_master_version','processing','inherited','inherited_from','logo_template',
-              'background_repair_pending','background_repair_key','regeneration_key','uploaded','concept_route','timing')
+              'background_repair_pending','background_repair_key','regeneration_key','uploaded','concept_route','timing','final_review')
         result={k:copy.deepcopy(row[k]) for k in keep if k in row}
         if review:=row.get('visual_review'):
             from .learning_visual import clean, composition_issue, TYPOGRAPHY
@@ -225,17 +230,21 @@ class LearningRuntime:
             stage='after' if candidate else 'before'
             current=[review.get(stage),review.get(stage+'_verify')]
             original=review['original']
+            pending=review['status']=='needs_review' and not row.get('final_review')
             result['visual_review']={
+                'text_expected':review.get('text_expected',True),
+                'before_suite_recheck':copy.deepcopy(review.get('before_suite_recheck')),
+                'after_suite_recheck':copy.deepcopy(review.get('after_suite_recheck')),
                 'status':review['status'], 'model':review['model'], 'first':review.get('before'),
                 **({'reasoning_effort':review['reasoning_effort']} if review.get('reasoning_effort') else {}), 'verification':review.get('before_verify'),
                 'after':review.get('after'), 'after_verification':review.get('after_verify'),
                 'before_focus':copy.deepcopy(review.get('before_focus')), 'after_focus':copy.deepcopy(review.get('after_focus')),
                 'before_brush':copy.deepcopy(review.get('before_brush')), 'after_brush':copy.deepcopy(review.get('after_brush')),
                 'review_sha256':(candidate or original)['sha256'],
-                'can_accept':review['status']=='needs_review' and (not candidate or any(clean(r) for r in current)),
-                'can_recompose':kind=='master' and review['status']=='needs_review'
+                'can_accept':pending and (not candidate or any(clean(r) for r in current)),
+                'can_recompose':kind=='master' and pending
                     and bool(review.get('removed_ad_module')) and composition_issue(*current),
-                'can_repair':review['status']=='needs_review' and review.get('text_expected',True) and not review.get('repair')
+                'can_repair':pending and review.get('text_expected',True) and not review.get('repair')
                     and not (review.get('removed_ad_module') and composition_issue(*current)) and any(
                     i['kind'] in TYPOGRAPHY for r in current if r for i in r['issues']),
                 'can_clean_lettering':kind=='master' and run['mode']=='real' and row['status']=='done'
@@ -307,6 +316,7 @@ class LearningRuntime:
         calls=compiled['counts']['image_model_master_calls']+backgrounds+(0 if inherited or uploaded else 1)
         value['counts'].update(baseline_reused=inherited,background_image_calls=backgrounds,expected_new_calls=calls,planned_image_calls=calls)
         if summary:return value
+        value['review_at_delivery']=self._review_at_delivery(run)
         if run['params'].get('concept'):value['concept']=copy.deepcopy(run['params']['concept'])
         value['params']={k:copy.deepcopy(run['params'][k]) for k in ('t1','t2','s1','s2','s3','cta','pids','image_model','ip','style','font','feature_note','product_facts') if k in run['params']}
         value['visual_config']=copy.deepcopy(run['plan'].get('visual_config',{}))
@@ -801,9 +811,10 @@ class LearningRuntime:
     def _suite_recheck_passed(self,run,row,entry,stage,source,first,second,focus,brush,reference=None):
         """One automatic adjudication per candidate. Never waive a confirmed defect."""
         from .learning_visual import clean, confirmed_issues, text_matches
-        if not self.auto_suite_review or self.stop_event.is_set():
-            return False
         review=row['visual_review'];allowed=entry['allowed_text']
+        if self.stop_event.is_set() or not (self.auto_suite_review or
+                self._review_at_delivery(run) and review.get('text_expected',True)):
+            return False
         reviewer=getattr(self.executor,'for_visual_review',lambda _review:self.executor)(review)
         if confirmed_issues(first,second,allowed,focus) or (brush or {}).get('verdict')=='review':
             return False
@@ -828,7 +839,9 @@ class LearningRuntime:
     def _visual_gate(self,run,row,entry,*,single=False,automatic=False):
         from .learning_visual import composition_issue, confirmed_issues, readable_outline_only, review_passed
         review=row.get('visual_review')
-        if not review or review['status']=='approved':return True
+        if not review or review['status']=='approved' or row.get('final_review'):return True
+        final_check=self._review_at_delivery(run) and review.get('text_expected',True)
+        automatic=automatic or final_check
         original=review['original']
         source=self._checked_file(run,original)
         with self.engine.lock:
@@ -839,6 +852,24 @@ class LearningRuntime:
         removed=_removed_module(entry)
         stage='before'
         approved=original
+
+        def unresolved(status,message):
+            # Finish sizing from the checked pixels, without claiming model or human approval.
+            if not final_check or self.stop_event.is_set():
+                return self._visual_hold(run,row,review,status,message)
+            reason='uncertain'
+            if status=='unavailable':reason='unavailable'
+            elif composition_issue(first,second):reason='composition'
+            elif confirmed_issues(first,second,allowed,focus):reason='defect'
+            candidate=dict(reason=reason,stage=stage,source_sha256=approved['sha256'],
+                           t1=allowed.get('t1',''),cta=allowed.get('cta',''))
+            with self.engine.lock:
+                review['status']=status
+                row.update(approved,status='processing' if single else 'done',error='',query_required=False,
+                           final_review=candidate)
+                self._save(run)
+            return True
+
         def audit_image(path,digest):
             box=entry.get('concept_audit_box')
             if not box or single and not removed:return path
@@ -863,14 +894,14 @@ class LearningRuntime:
                 self._suite_recheck_passed(run,row,entry,stage,audition,first,second,focus,brush))
             if not passed and manual.get('action')!='accept':
                 if 'unavailable' in (first['verdict'],(second or {}).get('verdict'),(focus or {}).get('verdict'),(brush or {}).get('verdict')):
-                    return self._visual_hold(run,row,review,'unavailable','AI 审核暂未完成，请重试审核。')
+                    return unresolved('unavailable','AI 审核暂未完成，请重试审核。')
                 if removed and composition_issue(first,second):
-                    return self._visual_hold(run,row,review,'needs_review','删减内容后构图需调整，请查看主体、正文和留白。')
+                    return unresolved('needs_review','删减内容后构图需调整，请查看主体、正文和留白。')
                 if not review.get('text_expected',True):
-                    return self._visual_hold(run,row,review,'needs_review','无字母版仍有疑点，请检查残字、按钮或主视觉。')
+                    return unresolved('needs_review','无字母版仍有疑点，请检查残字、按钮或主视觉。')
                 issues=confirmed_issues(first,second,allowed,focus)
                 if not issues:
-                    return self._visual_hold(run,row,review,'needs_review','AI 审核发现疑点，请核对原图。')
+                    return unresolved('needs_review','AI 审核发现疑点，请核对原图。')
                 self._visual_update(run,review,confirmed_issues=issues)
         needs_repair=bool(review.get('confirmed_issues'))
         if needs_repair:
@@ -890,8 +921,8 @@ class LearningRuntime:
                 self._suite_recheck_passed(run,row,entry,stage,audition,first,second,focus,brush,source))
             if not passed and review.get('manual',{}).get(stage,{}).get('action')!='accept':
                 if 'unavailable' in (first['verdict'],(second or {}).get('verdict'),(focus or {}).get('verdict'),(brush or {}).get('verdict')):
-                    return self._visual_hold(run,row,review,'unavailable','修复图已保存，请重试 AI 审核。')
-                return self._visual_hold(run,row,review,'needs_review','修复图仍有疑点，请核对后再扩版。')
+                    return unresolved('unavailable','修复图已保存，请重试 AI 审核。')
+                return unresolved('needs_review','修复图仍有疑点，请核对后再扩版。')
         with self.engine.lock:
             review['status']='approved'
             review['approved_by']='human' if review.get('manual',{}).get(stage,{}).get('action')=='accept' else 'luna'
@@ -937,6 +968,7 @@ class LearningRuntime:
                     self._new_version(output)
                 self._save(run)
                 return self.regenerate_canvas_master(rid,image_id,key,row['version'],_review_resume=True)
+            if row.get('final_review'):raise UserError('请在成品页查看并选择当前版本',409)
             if review['status']=='approved':raise UserError('审核已通过，请重新读取当前版本',409)
             candidate=review.get('repair',{}).get('result')
             stage='after' if candidate else 'before'
@@ -946,7 +978,17 @@ class LearningRuntime:
             if action=='recompose' and kind=='master' and review['status']=='needs_review' \
                     and review.get('removed_ad_module') and composition_issue(first,second):
                 return self.regenerate_canvas_master(rid,image_id,key,version,_review_resume=True,_redraw_review=True)
-            if action=='retry' and review['status'] in ('unavailable','needs_review'):
+            if action=='finish':
+                # Old held rows already have an image. Keep every stored read and repair receipt.
+                if (not self._review_at_delivery(run) or not review.get('text_expected',True)
+                        or row['status']!='visual_hold' or review['status'] not in ('unavailable','needs_review')
+                        or row.get('baseline_version')!=run['baseline']['version']
+                        or row.get('query_required') or self._public_row(run,row,kind).get('kie_recovery_action')):
+                    raise UserError('当前图片不支持继续制作，请刷新后查看状态',409)
+                if kind=='master' and any(o['master_id']==image_id and
+                        (o.get('background_repair_pending') or o.get('query_required')) for o in run['outputs']):
+                    raise UserError('请先恢复该组尚未完成的图片处理',409)
+            elif action=='retry' and review['status'] in ('unavailable','needs_review'):
                 if kind=='master':
                     entry=next(m for m in run['compiled']['masters'] if m['id']==image_id)
                 else:
@@ -1134,7 +1176,7 @@ class LearningRuntime:
         row.update(version=row.get('version',0)+1,status='queued',error='',query_required=False)
         for key in ('raw_path','path','sha256','raw_sha256','provider_task_id','provider_original_path','provider_original_sha256',
                     'reason_code','baseline_version','prompt','reference_bindings','source_master_id','source_master_version','reuse_baseline','processing','logo_template','logo_refresh_source','logo_review',
-                    'export_crop_box','background_processing','background_repair_pending','background_repair_key','background_operation_id','background_native_path','background_source','background_original','background_force_ai','visual_review'):
+                    'export_crop_box','background_processing','background_repair_pending','background_repair_key','background_operation_id','background_native_path','background_source','background_original','background_force_ai','visual_review','final_review'):
             row.pop(key,None)
         row.pop('background_request',None)
 
@@ -1160,6 +1202,8 @@ class LearningRuntime:
         path=Path(run['directory'])/'outputs'/output['placement_id']/str(output['image_index'])/(f"v{output['version']}"+ext)
         with self.engine.lock:
             if not self._closed:
+                if master.get('final_review'):
+                    output['final_review']=copy.deepcopy(master['final_review'])
                 output.update(prompt=master.get('prompt',''),reference_bindings=copy.deepcopy(master.get('reference_bindings',[])),
                               baseline_version=baseline_version,source_master_id=master['id'],source_master_version=master['version'],
                               reuse_baseline=bool(master.get('reuse_baseline')))
@@ -1201,7 +1245,7 @@ class LearningRuntime:
         threshold=mapping.get('natural_background_threshold_percent',8)
         planned=helper.plan(sw,sh,output['width'],output['height'],run['params']['image_model'],threshold_percent=threshold)
         proof={key:copy.deepcopy(master.get(key)) for key in ('id','version','prompt','reference_bindings','reuse_baseline',
-                'provider_task_id','provider_original_path','provider_original_sha256')}
+                'provider_task_id','provider_original_path','provider_original_sha256','final_review')}
         if not planned['background_needed'] and not force_ai:
             box=self._center_box(sw,sh,output['width'],output['height'])
             return dict(kind='local',source=str(source),source_sha256=source_sha,master=proof,
@@ -1337,6 +1381,7 @@ class LearningRuntime:
                 original=dict(raw_path=str(source),raw_sha256=digest,source_master_id=master['id'],
                               source_master_version=master['version'],baseline_version=baseline_version,
                               prompt=master.get('prompt',''),reference_bindings=copy.deepcopy(master.get('reference_bindings',[])))
+                if master.get('final_review'):original['final_review']=copy.deepcopy(master['final_review'])
                 with self.engine.lock:
                     output.update(background_repair_pending=True,background_repair_key=key,background_original=original)
                     record=run['operation_keys'].setdefault('background:'+key,{'at':time.time(),'output_ids':[]})
@@ -1916,7 +1961,7 @@ class LearningRuntime:
                            'logo_asset_sha256':snapshot['assets'][asset_id]['sha256']})
         return result
 
-    def package(self,rid,logo_asset_id=None,reviewed_versions=None,*,partial=False):
+    def package(self,rid,logo_asset_id=None,reviewed_versions=None,*,partial=False,confirmed_candidates=None):
         from .brand_logo import reviewed_image
         from .delivery import require_reviewed_versions
         from .learning_logo import ASSET_IDS
@@ -1947,6 +1992,9 @@ class LearningRuntime:
                     raise UserError('已完成版位有变化，请刷新后重试',409)
                 require_reviewed_versions(reviewed_versions,expected)
             rows=copy.deepcopy([reviewed_image(row,'path') for row in selected])
+            flagged={row['id']:row['sha256'] for row in rows if row.get('final_review')}
+            if flagged and (reviewed_versions is None or confirmed_candidates!=flagged or logo_asset_id is not None):
+                raise UserError('请在成品页逐张核对标记图片，勾选当前版本后再导出',409)
             if not partial:
                 run['busy']=True;self._save(run)
             self._packaging.add(rid)
@@ -1957,6 +2005,7 @@ class LearningRuntime:
             values=[(o['id'],o['sha256']) for o in rows]
             identity=values if logo_asset_id is None else {'images':values,'logo_asset_id':logo_asset_id}
             if layout:identity={'images':values,'logo_asset_id':logo_asset_id,'archive_layout':layout,'paths':paths}
+            if flagged:identity={'snapshot':identity,'confirmed_candidates':flagged}
             if partial:identity={'partial':True,'snapshot':identity,'expected_count':total,'missing':missing}
             fingerprint=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
             for existing in run['packages']:
@@ -1979,6 +2028,7 @@ class LearningRuntime:
                 manifest.append(dict(placement_id=row['placement_id'],image_index=row['image_index'],version=row['version'],
                                      baseline_version=row['baseline_version'],width=row['width'],height=row['height'],sha256=row['sha256'],
                                      path=archive_path,platform=spec.get('platform'),placement_name=spec.get('name'),logo_asset_id=actual_logo,
+                                     **({'confirmed_at_delivery':True} if row.get('final_review') else {}),
                                      logo_asset_sha256=logo_sha,logo_template=copy.deepcopy(template)))
             version=len(run['packages'])+1;pid=uuid.uuid4().hex
             target=Path(run['directory'])/'packages'/f'v{version:03d}-{pid}.zip';target.parent.mkdir(parents=True,exist_ok=True)

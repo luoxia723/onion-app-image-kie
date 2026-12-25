@@ -185,7 +185,9 @@ class Handler(BaseHTTPRequestHandler):
             if method=='POST' and redraw:return self.json(runtime.regenerate_output(rid,unquote(redraw.group(1)),idempotency_key=body.get('idempotency_key'),resume=body.get('resume',False),expected_version=body.get('expected_version')))
             logo_review=re.fullmatch(r'outputs/([^/]+)/review-logo',action or '')
             if method=='POST' and logo_review:return self.json(runtime.review_output_logo(rid,unquote(logo_review.group(1)),body))
-            if method=='POST' and action=='package':return self.json(runtime.package(rid,logo_asset_id=body.get('logo_asset_id'),reviewed_versions=body.get('reviewed_versions') or {}))
+            if method=='POST' and action=='package':
+                return self.json(runtime.package(rid,logo_asset_id=body.get('logo_asset_id'),
+                    reviewed_versions=body.get('reviewed_versions') or {},confirmed_candidates=body.get('confirmed_candidates')))
             visual=re.fullmatch(r'visual/(master|output)/([^/]+)',action or '')
             if method=='POST' and visual:
                 kind,image_id=visual.groups()
@@ -407,7 +409,7 @@ class Handler(BaseHTTPRequestHandler):
         with self.engine.lock:
             runtime=getattr(self.engine,'learning_runtime',None)
             if runtime is None:
-                runtime=LearningRuntime(self.engine);self.engine.learning_runtime=runtime
+                runtime=LearningRuntime(self.engine,review_at_delivery=True);self.engine.learning_runtime=runtime
             return runtime
 
     def dispatch(self):

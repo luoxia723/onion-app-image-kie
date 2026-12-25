@@ -475,3 +475,20 @@ select:focus-visible, textarea:focus-visible, [tabindex]:focus-visible { outline
   .learning-baseline-summary { grid-template-columns: 1fr; padding: 18px; gap: 12px; }
   .learning-baseline-summary dl { gap: 10px; }
 }
+
+.learning-final-note {
+  display: grid;
+  gap: 4px;
+  margin-block: 10px;
+  border: 1px solid #ead3a2;
+  border-radius: 9px;
+  background: #fffaee;
+  padding: 10px 12px;
+  color: #70430b;
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.learning-final-note.is-checked { color: #236454; background: #eff9f6; border-color: #c6e5db; }
+.learning-final-note button { justify-self: start; margin-top: 4px; }
+.learning-review-toolbar { flex-wrap: wrap; }

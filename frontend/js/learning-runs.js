@@ -17,6 +17,11 @@ function applyLearningRunQueue(run){
 function installLearningRun(run){
  if(!run||typeof run.id!=='string')throw new Error('学习机任务数据不完整');
  if(run.id===LEARNING_RUNS.current?.id&&Number.isInteger(run.revision)&&Number.isInteger(LEARNING_RUNS.current.revision)&&run.revision<LEARNING_RUNS.current.revision)return;
+ const previous=LEARNING_RUNS.current;
+ if(run.review_at_delivery&&previous?.id===run.id&&previous.status==='generating_suite'&&run.status==='completed'&&
+    S.learningStageRun===run.id&&S.learningStage==='progress'&&!S.learningImagePreview){
+  S.learningOutputFilter='all';S.learningRunChannel='';productionSelectStage(run,'results');
+ }
  LEARNING_RUNS.current=run;const index=LEARNING_RUNS.items.findIndex(x=>x.id===run.id);
  if(index<0)LEARNING_RUNS.items.unshift(run);else LEARNING_RUNS.items[index]=run;
  LEARNING_RUNS.error='';S.learningRunId=run.id;applyLearningRunQueue(run);
@@ -168,7 +173,7 @@ async function resolveLearningVisual(kind,id,action){
  if(!run||learningRunBusy(run)||LEARNING_RUNS.actionBusy)return;
  const row=(kind==='master'?run.masters:run.outputs).find(item=>item.id===id),review=row?.visual_review;
  if(!review)return;
- const scope=[run.id,'visual',kind,id,row.version,action].join(':');
+ const scope=[run.id,'visual',kind,id,row.version,review.review_sha256,action].join(':');
  const key=LEARNING_RUNS.actionKeys[scope]||(LEARNING_RUNS.actionKeys[scope]=crypto.randomUUID());
  const epoch=viewEpoch;LEARNING_RUNS.actionBusy=true;LEARNING_RUNS.error='';render();
  try{
@@ -177,28 +182,45 @@ async function resolveLearningVisual(kind,id,action){
   delete LEARNING_RUNS.actionKeys[scope];
   if(epoch!==viewEpoch||LEARNING_RUNS.current?.id!==run.id)return;
   installLearningRun(next);
+  if(action==='finish'){
+   S.learningImagePreview=null;
+   productionSelectStage(next,kind==='master'?'progress':'results');
+   toast('正在沿用已有图片制作成品');
+  }
  }catch(error){
   if(error.status&&error.status<500)delete LEARNING_RUNS.actionKeys[scope];
   if(epoch===viewEpoch){LEARNING_RUNS.error=error.message;report(error)}
  }finally{LEARNING_RUNS.actionBusy=false;if(epoch===viewEpoch)render()}
 }
+// A reviewed Logo change can replace the visible pixels without changing the version.
+function learningSelectionValue(row){return row.final_review?row.version+':'+row.sha256:row.version}
+function learningSelected(run,row){
+ return deliveryReviewSelection(learningDeliveryScope(run)).get(row.id)===learningSelectionValue(row);
+}
 function learningReadyVersions(run){
- return Object.fromEntries((run.outputs||[]).filter(row=>row.status==='done'&&row.image_url&&Number.isInteger(row.version)&&row.version>0).map(row=>[row.id,row.version]));
+ return Object.fromEntries((run.outputs||[]).filter(row=>row.status==='done'&&row.image_url&&Number.isInteger(row.version)&&row.version>0).map(row=>[row.id,learningSelectionValue(row)]));
 }
 function learningDeliveryScope(run){return 'learning:'+run.id}
-function setLearningDeliveryReview(checked,id=null,version=null){
+function setLearningDeliveryReview(checked,id=null,version=null,sha256=null){
  const run=LEARNING_RUNS.current;
  if(!run||LEARNING_RUNS.actionBusy||learningRunBusy(run))return;
  const versions=learningReadyVersions(run);
- if(id&&versions[id]!==version)return;
- updateDeliverySelection(learningDeliveryScope(run),id?{[id]:version}:versions,checked);render();
+ if(id){
+  const row=run.outputs.find(o=>o.id===id);
+  if(!row||!versions[id]||row.version!==version||(row.final_review&&row.sha256!==sha256))return;
+  updateDeliverySelection(learningDeliveryScope(run),{[id]:versions[id]},checked);
+ }else{
+  if(checked)for(const row of run.outputs)if(row.final_review)delete versions[row.id];
+  updateDeliverySelection(learningDeliveryScope(run),versions,checked);
+ }
+ render();
 }
 function viewLearningDeliveryReview(run,row,active,prefix='learning-review'){
  const ready=row.status==='done'&&row.image_url&&Number.isInteger(row.version)&&row.version>0;
- const checked=ready&&deliveryReviewSelection(learningDeliveryScope(run)).get(row.id)===row.version;
- return viewDeliveryReviewCheckbox(prefix+'-'+encodeURIComponent(row.id),'选中 '+(row.name||'本图')+' '+row.width+'×'+row.height+' 作为交付成品',checked,
+ const checked=ready&&learningSelected(run,row);
+ return viewDeliveryReviewCheckbox(prefix+'-'+encodeURIComponent(row.id),(row.final_review?'已核对并选中 ':'选中 ')+(row.name||'本图')+' '+row.width+'×'+row.height+' 作为交付成品',checked,
   active&&ready&&!LEARNING_RUNS.actionBusy&&!learningRunBusy(run),
-  `setLearningDeliveryReview(this.checked,${learningRunJs(row.id)},${Number(row.version)||0})`);
+  `setLearningDeliveryReview(this.checked,${learningRunJs(row.id)},${Number(row.version)||0}${row.final_review?','+learningRunJs(row.sha256):''})`);
 }
 async function switchLearningReviewLogo(id,version,assetId,sha256){
  const run=LEARNING_RUNS.current;
@@ -218,10 +240,13 @@ async function switchLearningReviewLogo(id,version,assetId,sha256){
 async function packageLearningRun(){
  const run=LEARNING_RUNS.current;if(!run||LEARNING_RUNS.actionBusy||learningRunBusy(run))return;
  if(!learningRunOutputsReady(run))return toast('请先完成所有版位再保存图包');
- const reviewed_versions=reviewedDeliveryVersions(learningDeliveryScope(run),learningReadyVersions(run));
- if(Object.keys(reviewed_versions).length!==run.outputs.length)return toast('请先选中全部成品再导出整套');
+ const selected=reviewedDeliveryVersions(learningDeliveryScope(run),learningReadyVersions(run));
+ if(Object.keys(selected).length!==run.outputs.length)return toast('请先选中全部成品再导出整套');
+ const payload={reviewed_versions:Object.fromEntries(run.outputs.map(o=>[o.id,o.version]))};
+ const flagged=run.outputs.filter(o=>o.final_review);
+ if(flagged.length)payload.confirmed_candidates=Object.fromEntries(flagged.map(o=>[o.id,o.sha256]));
  LEARNING_RUNS.actionBusy=true;LEARNING_RUNS.error='';render();const epoch=viewEpoch;
- try{const pkg=await request(learningRunPath(run.id,'/package'),'POST',{reviewed_versions});if(epoch!==viewEpoch||S.learningRunId!==run.id)return;
+ try{const pkg=await request(learningRunPath(run.id,'/package'),'POST',payload);if(epoch!==viewEpoch||S.learningRunId!==run.id)return;
   const next=await request(learningRunPath(run.id));if(epoch!==viewEpoch||S.learningRunId!==run.id)return;
   installLearningRun(next);if(pkg.download_url)downloadLink(pkg.download_url);toast(run.mode==='real'?'图包已保存':'演练图包已保存，内容为模拟图片');
  }catch(error){if(epoch===viewEpoch){LEARNING_RUNS.error=error.message;report(error)}}finally{LEARNING_RUNS.actionBusy=false;if(epoch===viewEpoch)render()}
@@ -403,6 +428,7 @@ function learningReviewSequence(run,preview){
  const filter=outputs?S.learningRunChannel:'';
  return ((outputs?run.outputs:run.masters)||[]).filter(row=>
   (!filter||(row.platform||row.channel)===filter)
+  &&(!outputs||S.learningOutputFilter!=='final'||row.final_review||row.id===preview.id)
   &&(row.id===preview.id||row.image_url||row.visual_review?.repair_url||row.visual_review?.original_url));
 }
 function stepLearningReview(offset){
@@ -427,7 +453,7 @@ function viewLearningImageDetails(run){
   <div class="preview-image-facts">${selected?.width&&selected?.height?`<span>${selected.width}×${selected.height}</span>`:''}${selected?.image_url?`<a href="${esc(imageUrl)}" download>下载这张图片</a>`:''}</div>
  </div>`;
 
- return `<div class="mask learning-image-modal review-mask" role="dialog" aria-modal="true" aria-label="学习机图片详情" onclick="if(event.target===this)closeLearningImage()"><div class="learning-image-dialog"><div class="learning-image-detail-header"><h3>${esc(title)}</h3><button class="x" id="learning-image-close" aria-label="关闭图片详情" onclick="closeLearningImage()">×</button></div><div class="learning-image-detail-layout">${stage}<section class="learning-image-info" aria-label="图片版本与实际提示词">${versions.length?`<label class="learning-detail-version">图片版本<select id="learning-image-version" ${LEARNING_RUNS.actionBusy?'disabled':''} onchange="setLearningImageDetailVersion(this.value)">${versions.map(row=>`<option value="${row.version}" ${row.version===preview.version?'selected':''}>第${row.version}版${row.version===current.version?' · 当前':''}</option>`).join('')}</select></label>`:''}${selected&&preview.kind==='output'&&selected.version===current.version?viewLearningDeliveryReview(run,selected,true,'learning-detail-review'):''}${selected?.baseline_version?`<p class="field-help">${isSharedCanvasRun(run)?'来源快照记录：第':'来源：基准图第'}${selected.baseline_version}版</p>`:''}${selected?viewProductionVisual(preview.kind,selected,learningRunBusy(run)||LEARNING_RUNS.actionBusy,selected.version===current.version):''}${selected?viewProductionImageActions(run,preview.kind,current,selected):''}${selected?viewLearningActualPrompt(run,selected,preview.kind,preview.id,true,'detail'):isSharedCanvasRun(run)?'<p class="field-help">这是冻结的来源图快照，未重新生图；原历史提示词请在来源任务中查看。</p>':'<p class="field-help">这张图片未保存可查看的提示词记录。</p>'}${selected&&preview.kind==='output'&&run.mode==='real'&&typeof openMasterCanvasFromLearningOutput==='function'&&!(isSharedCanvasRun(run)&&run.target_kind==='ordinary')?`<button id="master-canvas-learning-output" ${learningRunBusy(run)||selected.version!==current.version||selected.status!=='done'?'disabled':''} onclick="openMasterCanvasFromLearningOutput(${learningRunJs(preview.id)},${selected.version})">制作多尺寸母版</button>`:''}</section></div></div></div>`;
+ return `<div class="mask learning-image-modal review-mask" role="dialog" aria-modal="true" aria-label="学习机图片详情" onclick="if(event.target===this)closeLearningImage()"><div class="learning-image-dialog"><div class="learning-image-detail-header"><h3>${esc(title)}</h3><button class="x" id="learning-image-close" aria-label="关闭图片详情" onclick="closeLearningImage()">×</button></div><div class="learning-image-detail-layout">${stage}<section class="learning-image-info" aria-label="图片版本与实际提示词">${versions.length?`<label class="learning-detail-version">图片版本<select id="learning-image-version" ${LEARNING_RUNS.actionBusy?'disabled':''} onchange="setLearningImageDetailVersion(this.value)">${versions.map(row=>`<option value="${row.version}" ${row.version===preview.version?'selected':''}>第${row.version}版${row.version===current.version?' · 当前':''}</option>`).join('')}</select></label>`:''}${selected&&preview.kind==='output'&&selected.version===current.version?viewLearningDeliveryReview(run,selected,true,'learning-detail-review'):''}${selected?.baseline_version?`<p class="field-help">${isSharedCanvasRun(run)?'来源快照记录：第':'来源：基准图第'}${selected.baseline_version}版</p>`:''}${selected&&preview.kind==='output'?viewFinalReviewNote(run,selected,selected.version===current.version):''}${selected?viewProductionVisual(preview.kind,selected,learningRunBusy(run)||LEARNING_RUNS.actionBusy,selected.version===current.version,run):''}${selected?viewProductionImageActions(run,preview.kind,current,selected):''}${selected?viewLearningActualPrompt(run,selected,preview.kind,preview.id,true,'detail'):isSharedCanvasRun(run)?'<p class="field-help">这是冻结的来源图快照，未重新生图；原历史提示词请在来源任务中查看。</p>':'<p class="field-help">这张图片未保存可查看的提示词记录。</p>'}${selected&&preview.kind==='output'&&run.mode==='real'&&typeof openMasterCanvasFromLearningOutput==='function'&&!(isSharedCanvasRun(run)&&run.target_kind==='ordinary')?`<button id="master-canvas-learning-output" ${learningRunBusy(run)||selected.version!==current.version||selected.status!=='done'?'disabled':''} onclick="openMasterCanvasFromLearningOutput(${learningRunJs(preview.id)},${selected.version})">制作多尺寸母版</button>`:''}</section></div></div></div>`;
 }
 function viewLearningBaselineSource(run){
  const source=run.baseline_source;if(run.baseline?.inherited!==true||typeof source?.run_id!=='string'||!source.run_id)return '';

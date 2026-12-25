@@ -352,3 +352,38 @@ def test_select_historical_baseline_http_is_local_and_next_generation_never_over
     assert next_run['baseline']['version']==4
     assert sorted(row['version'] for row in next_run['baseline_versions'])==[1,2,3]
     assert [request(row['image_url'])[1] for row in versions]==before
+
+
+def test_browser_auto_review_finishes_candidates_and_requires_exact_final_selection(api):
+    from tests_local.test_learning_visual import VisualProvider, run_started
+    engine, request = api
+    engine.settings.key, engine.settings.planning_key = 'test-only-image', 'test-only-planning'
+    assert request('/api/learning-machine/runs')[0] == 200
+    runtime = engine.learning_runtime  # exercise the real HTTP server's review policy
+    executor = runtime.executor = VisualProvider(engine.settings)
+    executor.post_repair_wrong_read = True
+    rid, run = run_started(runtime, ['learning-bbg-logo-banner-988x460', 'learning-dsl-resource-500x312',
+                                     'learning-xueersi-1125x885'])
+    assert run['status'] == 'completed' and run['counts']['completed_outputs'] == 3
+    rows = {r['group_id']: r for r in run['masters']}
+    assert rows['E3']['visual_review']['status'] == 'approved'
+    assert len([e for e in executor.events if e[:2] == ('review', 'learning-master-E3')]) == 3
+    assert len([e for e in executor.events if e[:2] == ('generate', 'typography_repair')]) == 1
+    review = rows['D3']['visual_review']
+    assert review['status'] == 'needs_review' and review['repaired'] and not review['approved_by']
+    assert not review['can_accept']
+    flagged, = [o for o in run['outputs'] if o.get('final_review')]
+    assert flagged['source_master_id'] == rows['D3']['id']
+    assert flagged['final_review']['source_sha256'] == review['review_sha256']
+    assert flagged['final_review']['t1'] == run['params']['t1']
+    assert request(flagged['image_url'])[0] == 200
+    base = '/api/learning-machine/runs/' + rid
+    versions = {o['id']: o['version'] for o in run['outputs']}
+    assert request(base+'/package', 'POST', dict(reviewed_versions=versions))[0] == 409
+    assert request(base+'/package', 'POST', dict(reviewed_versions=versions,
+                   confirmed_candidates={flagged['id']: 'a'*64}))[0] == 409
+    payload = dict(reviewed_versions=versions, confirmed_candidates={flagged['id']: flagged['sha256']})
+    status, package = request(base+'/package', 'POST', payload)
+    assert status == 200 and package['image_count'] == 3
+    assert request(package['download_url'])[0] == 200
+    assert request(base+'/package', 'POST', payload)[1]['id'] == package['id']

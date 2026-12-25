@@ -487,3 +487,54 @@ test('三版中可用回中间一版，当前已有这一版整套时不重复�
  assert.deepEqual(calls.map(x=>x.path.split('/').pop()),['select-baseline','confirm']);
  assert.equal(execute('productionStage(LEARNING_RUNS.current)'),'results');
 });
+
+test('成品核对保留待确认项，批量勾选跳过疑点，交付绑定最终图片',async()=>{
+ const one={id:'one',name:'成品一',status:'done',platform:'步步高',width:988,height:460,version:1,image_url:'/one',sha256:'hash-one'};
+ const two={...one,id:'two',name:'成品二',image_url:'/two',sha256:'hash-two',final_review:{t1:'确认的正文',cta:'立即下载',reason:'uncertain'}};
+ const run=readyRun({mode:'real',status:'completed',counts:{output_count:2},suite:{status:'completed',baseline_version:1},outputs:[one,two]});
+ run.approval=approval(run);
+ const calls=[];const {context,execute}=setup(async(path,method,body)=>{calls.push({path,method,body});return run});
+ context.run=run;execute('installLearningRun(run);S.view="learning-run";S.learningStage="results";S.learningStageRun=run.id');
+ assert.match(execute('viewLearningRun()'),/待核对/);
+ execute('setLearningDeliveryReview(true)');
+ await execute('packageLearningRun()');assert.equal(calls.length,0);
+ execute("setLearningOutputFilter('final')");
+ const cards=execute('viewLearningRun()');
+ assert.match(cards,/确认的正文/);assert.match(cards,/立即下载/);assert.doesNotMatch(cards,/成品一/);
+ execute('openLearningImage("/two","成品二","output","two",1)');
+ assert.match(execute('viewLearningImageDetails(run)'),/确认的正文/);
+ execute('setLearningDeliveryReview(true,"two",1,"hash-two")');
+ two.sha256='changed-logo';
+ await execute('packageLearningRun()');assert.equal(calls.length,0);
+ execute('setLearningDeliveryReview(true,"two",1,"changed-logo")');
+ await execute('packageLearningRun()');
+ assert.deepEqual({...calls[0].body.reviewed_versions},{one:1,two:1});
+ assert.deepEqual({...calls[0].body.confirmed_candidates},{two:'changed-logo'});
+});
+
+test('老批次恢复已有母版直接制作成品，详情兼容缺少局部读数的旧记录',async()=>{
+ const master={id:'learning-master-D3',version:1,status:'visual_hold',visual_review:{
+  status:'needs_review',original_url:'/orig',after_focus:{verdict:'unavailable'},review_sha256:'sha'}};
+ const run=readyRun({mode:'real',review_at_delivery:true,status:'failed',suite:{status:'failed',baseline_version:1},masters:[master]});
+ run.approval=approval(run);
+ const {context,execute}=setup();context.run=run;
+ execute('installLearningRun(run);S.view="learning-run"');
+ const html=execute('viewLearningRun()');
+ assert.match(html,/继续制作成品/);assert.doesNotMatch(html,/>复核文字</);
+ execute('openLearningImage("","母版","master","learning-master-D3",1)');
+ assert.match(execute('viewLearningImageDetails(run)'),/查看审核原图/);
+});
+
+test('旧批次还有别的异常时只继续选中的母版，不重复提交整套',async()=>{
+ const master={id:'D3',status:'visual_hold',version:2,visual_review:{status:'needs_review',review_sha256:'old-candidate'}};
+ const run=readyRun({mode:'real',review_at_delivery:true,status:'failed',suite:{status:'failed',baseline_version:1},
+   masters:[master,{id:'C2',status:'failed',version:1}],outputs:[{id:'item',master_id:'D3',version:2,status:'blocked'}]});
+ run.approval=approval(run);
+ const calls=[];const {context,execute}=setup(async(path,method,body)=>{calls.push({path,method,body});return run});
+ context.run=run;execute('installLearningRun(run);S.view="learning-run"');
+ const markup=execute('viewProductionMasterActions(run,run.masters[0],false)');
+ assert.match(markup,/继续制作本组/);assert.doesNotMatch(markup,/复核文字/);
+ await execute('resolveLearningVisual("master","D3","finish")');
+ assert.equal(calls.length,1);assert.equal(calls[0].path,'/learning-machine/runs/run-one/visual/master/D3');
+ assert.equal(calls[0].body.sha256,'old-candidate');assert.equal(calls[0].body.version,2);
+});

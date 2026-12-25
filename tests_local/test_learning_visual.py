@@ -512,3 +512,92 @@ def test_workbench_readable_outline_does_not_trigger_paid_cleaning(live_boundary
     assert finished['counts']['completed_outputs']==1
     assert finished['masters'][0]['visual_review']['status']=='approved'
     assert not any(event[:2]==('generate','typography_repair') for event in executor.events)
+
+
+def test_existing_holds_resume_as_final_candidates_once_without_repeating_images(live_boundary):
+    service, executor, _ = live_boundary
+    executor.post_repair_available = False
+    rid, old = run_started(service, ['learning-bbg-logo-banner-988x460', 'learning-xueersi-1125x885'])
+    assert old['counts']['completed_outputs'] == 1
+    done = next(o for o in old['outputs'] if o['status'] == 'done')
+    calls = [e for e in executor.events if e[0] == 'generate']
+    service.review_at_delivery = True
+    assert service.get(rid)['review_at_delivery']
+    service.expand_suite(rid, 'resume-legacy-for-review')
+    run = settled(service, rid)
+    assert run['counts']['completed_outputs'] == 2
+    assert done == next(o for o in run['outputs'] if o['id'] == done['id'])
+    assert [e for e in executor.events if e[0] == 'generate'] == calls
+    candidate, = [o for o in run['outputs'] if o.get('final_review')]
+    assert candidate['final_review']['reason'] == 'unavailable'
+    service.reload()
+    assert next(o for o in service.get(rid)['outputs'] if o['id'] == candidate['id']) == candidate
+    with pytest.raises(UserError):
+        service.package(rid)
+    service.regenerate_output(rid, candidate['id'], 'regenerate-checked-output', expected_version=1)
+    updated = settled(service, rid)
+    latest = next(o for o in updated['outputs'] if o['id'] == candidate['id'])
+    assert latest['version'] == 2 and not latest.get('final_review')
+    assert latest['versions'][0]['final_review'] == candidate['final_review']
+
+
+def test_text_disputed_on_wide_banner_keeps_flag_through_background_logo_and_single(live_boundary, monkeypatch):
+    service, executor, _ = live_boundary
+    service.review_at_delivery = True
+    reads = []
+    def uncertain(path, allowed, independent, reference, stop_event, **kw):
+        reads.append(independent)
+        return response(allowed, 'review')
+    monkeypatch.setattr(executor, 'inspect_typography', uncertain)
+    rid, run = run_started(service, ['learning-youxuepai-logo-1400x340'])
+    old = run['outputs'][0]
+    assert run['status'] == 'completed' and reads == [False, True, True]
+    assert old['processing']['ai_background_repaired']
+    assert old['final_review']['cta'] == '' and old['final_review']['stage'] == 'before'
+    assert not any(e[:2] == ('generate', 'typography_repair') for e in executor.events)
+    master = run['masters'][0]
+    with pytest.raises(UserError):
+        service.resolve_visual_review(rid, 'master', master['id'], 'accept', 1,
+                                      master['visual_review']['review_sha256'], 'stale-manual-decision')
+    from local_app import learning_logo
+    config = learning_logo.config(executor.settings)
+    learning_logo.save_templates(executor.settings, dict(revision=config['revision'], templates=[
+        dict(placement_id=old['placement_id'], asset_id='learning.logo.black', x=.04, y=.05, width=.13)]))
+    service.refresh_logos(rid, 'final-review-logo-refresh')
+    current = settled(service, rid)['outputs'][0]
+    assert current['version'] == 2 and current['final_review'] == old['final_review']
+    with pytest.raises(UserError):
+        service.package(rid, reviewed_versions={old['id']: 2})
+    service.regenerate_output(rid, old['id'], 'final-review-single', expected_version=2)
+    single = settled(service, rid)['outputs'][0]
+    assert single['version'] == 3 and single['status'] == 'done' and single['final_review']
+    assert single['visual_review']['approved_by'] is None
+    assert reads == [False, True, True]*2
+
+
+def test_resume_held_master_with_other_failures_does_not_submit_or_claim_other_images(live_boundary, monkeypatch):
+    service, executor, _ = live_boundary
+    generate = executor.generate_image
+    def other_failure(job, stop_event):
+        if job.get('id') == 'learning-master-C2':
+            raise UserError('测试其他组失败')
+        return generate(job, stop_event)
+    monkeypatch.setattr(executor, 'generate_image', other_failure)
+    executor.post_repair_wrong_read = True
+    rid, old = run_started(service, ['learning-bbg-logo-banner-988x460', 'learning-xueersi-1125x885'])
+    master = next(m for m in old['masters'] if m['group_id']=='D3')
+    failed = next(m for m in old['masters'] if m['group_id']=='C2')
+    assert failed['status'] == 'failed'
+    digest = master['visual_review']['review_sha256']
+    service.review_at_delivery = True
+    calls = [e for e in executor.events if e[0]=='generate']
+    with pytest.raises(UserError):
+        service.resolve_visual_review(rid, 'master', master['id'], 'finish', 1, 'old', 'finish-stale-proof')
+    for _ in range(2):
+        service.resolve_visual_review(rid, 'master', master['id'], 'finish', 1, digest, 'finish-one-legacy')
+        run = settled(service,rid)
+        assert run['counts']['completed_outputs']==1
+        assert failed == next(m for m in run['masters'] if m['group_id']=='C2')
+        assert [e for e in executor.events if e[0]=='generate'] == calls
+    with pytest.raises(UserError):
+        service.resolve_visual_review(rid, 'master', master['id'], 'finish', 1, digest, 'finish-after-done')
